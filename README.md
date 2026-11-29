@@ -14,7 +14,7 @@ BIOS (default folder `/bios/ps2`) and your own game dumps (default folder `/roms
 folders can be changed in Settings -> App. The app keeps its own files in `/switch/sw2ps2`
 (save states in `states/`, per-game settings in `settings/`).
 
-<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/7172eb19-a984-47e3-87d2-745547d571c3" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/47540bdc-5e51-485d-b11b-4811203b4424" />
 
 ## Features
 
