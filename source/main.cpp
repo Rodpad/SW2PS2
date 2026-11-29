@@ -87,7 +87,7 @@ static const Theme THEMES[] = {
     // Retro Blue: the 128-bit console's system menu, deep midnight blue on black lit by its blue glow (the accent);
     // button icons black like its pad's buttons, the face letters in its pad's four colours (the button in the same
     // place: top green, right red, bottom blue, left pink), the other keys' letters grey like the pad's printed labels
-    {"Retro Blue", 0x03050d, 0x0b1430, 0x000000, 0xeef3ff, 0xa6b6de, 0x4f8cff, 0x16285a, 0xf0505f, 0x7c9cff, 0x3cc79f, 0xe58ad6, 1.6f, false, 0x111114, 0xb4b4bc, true, false, "Orbitron.ttf", "Orbitron.ttf", 400, 700}};
+    {"Retro Blue", 0x03050d, 0x0b1430, 0x000000, 0xeef3ff, 0xa6b6de, 0x4f8cff, 0x16285a, 0xf0505f, 0x7c9cff, 0x3cc79f, 0xe58ad6, 1.6f, false, 0x111114, 0xb4b4bc, true, false, "Oxanium.ttf", "Oxanium.ttf", 400, 700}};
 static const int THEME_COUNT = (int)(sizeof THEMES / sizeof THEMES[0]);
 // The saved theme: by name ("themeName"); settings from before that hold a position in the list all the apps
 // shared then (Dark .. Orange, Retro Purple ("Retro" before), Retro Colour, Retro Red, Retro Station / Retro Blue). A
@@ -98,12 +98,12 @@ static int themeFromSettings(const Json* name, const Json* index) {
   if (name && name->isStr()) want = name->s;
   else if (index && index->isNum() && index->n >= 0 && index->n < (int)(sizeof OLD / sizeof OLD[0])) want = OLD[(int)index->n];
   if (want == "Retro" || want == "Retro Station") want = want == "Retro" ? "Retro Purple" : "Retro Blue";
-  if (want.empty()) return 0;
+  if (want.empty()) return 8;
   for (int i = 0; i < THEME_COUNT; i++) if (want == THEMES[i].name) return i;
   if (want.rfind("Retro", 0) == 0) for (int i = 0; i < THEME_COUNT; i++) if (string(THEMES[i].name).rfind("Retro", 0) == 0) return i;
   return 0;
 }
-static int themeIndex = 0;
+static int themeIndex = 8;  // The app's retro theme is the default.
 static uint32_t C_FACE[4] = {0, 0, 0, 0};  // A, B, X, Y icon colours of the theme (0: the usual)
 static uint32_t C_KEY = 0, C_KEYINK = 0; static bool C_FACEINK = false;  // the theme's button icon fill and letters (0: the usual)
 static float lumOf(uint32_t c) { return (0.299f * ((c >> 16) & 255) + 0.587f * ((c >> 8) & 255) + 0.114f * (c & 255)) / 255; }
@@ -770,6 +770,7 @@ static bool internetConnected() {
   return ok;
 }
 static void loadSettings() {
+  applyTheme(themeIndex);  // Apply the default even when no settings file exists.
   for (int pl = 0; pl < 4; pl++) resetPadMap(pl);  // the standard layout, before the defaults are captured
   defaultSettings = settingsJson(gameValues());
   string t; Json v;
@@ -931,7 +932,7 @@ static boxart::System artSystem() {
 // This app, for the shared front end (sw2ui): its name, the games it wants, how far down its covers a favourite's
 // star sits (below a header strip on the cover: the PS2's).
 static const char* APP_NAME = "SW2PS2";
-static const char* APP_CREDITS = "Emulation: the OunceSX2, ARMSX2 and PCSX2 core (GPL-3.0-or-later).\nRetro Blue font: Orbitron by The League of Moveable Type (SIL Open Font Licence).\nInterface fonts: Roboto and Source Code Pro.";
+static const char* APP_CREDITS = "Emulation: the OunceSX2, ARMSX2 and PCSX2 core (GPL-3.0-or-later).\nRetro Blue font: Oxanium by Severin Meyer (SIL Open Font Licence).\nInterface fonts: Roboto and Source Code Pro.";
 static const char* ROM_HINT = "PS2 disc images (.iso, .chd, .cso or .cue with its .bin)";
 static const float STAR_TOP = 0.095f;
 static const float GRID_ASPECT = 0.72f;  // a cover slot's width against its height (PS2 cases are portrait)
@@ -2095,8 +2096,9 @@ static vector<SettingItem> settingsFor(int cat, bool adv) {
   static const vector<string> NOT_HERE = {"Run-ahead", "Rewind (hold ZL)", "Fast-forward", "Fast-forward speed", "Turbo speed", "Button mapping for", "Audio filter",
       "Switch A button", "Switch B button", "Switch X button", "Switch Y button", "Switch L button", "Switch R button"};
   for (auto& it : settingsItems())
-    if (!contains(NOT_HERE, it.label) && (adv || !contains(ADVANCED_SETTINGS, it.label)) && settingsCatOf(it.label) == cat && it.label != "Theme" &&
+    if (!contains(NOT_HERE, it.label) && (adv || !contains(ADVANCED_SETTINGS, it.label)) && settingsCatOf(it.label) == cat && it.label != "Theme" && it.label != "Debug logging" &&
         (multitapDefault || (it.label != "Player 3 buttons" && it.label != "Player 4 buttons"))) items.push_back(it);
+  if (adv && cat == 3) for (auto& it : settingsItems()) if (it.label == "Debug logging") items.push_back(it);
   if (adv && cat == 3)
     items.push_back({"Reset all settings", [] { return vector<string>{"Press {A}", "Press {A} again to confirm"}; }, [] { return resetArmed ? 1 : 0; },
                      [](int v) { if (resetArmed) { resetArmed = false; resetAllSettings(); gfx::setHighRefresh(displayMode == 1); rebuildSettings(); settingsIndex = 0; settingsTop = 0; showToast("All settings reset to defaults"); } else resetArmed = true; }});
