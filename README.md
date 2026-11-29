@@ -174,6 +174,10 @@ SW2PS2 uses the [OunceSX2](https://github.com/nyathea/OunceSX2) core with its ow
 
 ## Building
 
+The menu, graphics and box art code is shared with the other SW2 emulators in
+[SW2UI](https://github.com/Rodpad/SW2UI), included as the `sw2ui/` submodule: clone with
+`git clone --recursive`, or run `git submodule update --init` in an existing clone.
+
 Needs devkitPro (devkitA64) with the ounce-devkit Switch 2 additions (libounce, kaiHEN, OunceVK).
 
 1. `tools/setup_third_party.sh` clones the cores at the pinned commits and applies `patches/`.

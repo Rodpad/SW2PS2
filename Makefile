@@ -24,12 +24,12 @@ endif
 
 APP_TITLE	:=	SW2PS2
 APP_AUTHOR	:=	Rodpad
-APP_VERSION	:=	1.6.0-exp.1
+APP_VERSION	:=	1.6.0-exp.2
 
 TARGET		:=	sw2ps2
 BUILD		:=	build
-SOURCES		:=	source native
-INCLUDES	:=	source native third_party/ouncesx2-eval/src/3rdparty/libretro
+SOURCES		:=	source sw2ui/source native
+INCLUDES	:=	source sw2ui/source native third_party/ouncesx2-eval/src/3rdparty/libretro
 ROMFS		:=	romfs
 ICON		:=	sw2ps2.jpg
 
