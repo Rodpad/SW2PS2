@@ -10,6 +10,10 @@ int main() {
   if (!card.makeDir("/TEST") || !card.writeFile("/TEST/hello", {1,2,3,4})) return 2;
   PS2SaveFile save;
   if (!card.exportSaveFile("/TEST", save) || !save.save(p, SaveFormat::EMS)) return 3;
+  PS2SaveFile verified;
+  if (!verified.load(p) || verified.getEntries().size() != save.getEntries().size()) return 8;
+  for (size_t i = 0; i < save.getEntries().size(); ++i)
+    if (verified.getEntries()[i].dirEntry.name != save.getEntries()[i].dirEntry.name || verified.getEntries()[i].data != save.getEntries()[i].data) return 9;
   card.close();
   if (!card.open(a) || !card.check() || card.readFile("/TEST/hello") != std::vector<uint8_t>({1,2,3,4})) return 4;
   if (!card.remove("/TEST") || !card.check() || card.hasEntry("/TEST")) return 5;

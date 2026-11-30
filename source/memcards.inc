@@ -10,7 +10,7 @@ static vector<string> cardEntries, cardFiles;
 static vector<CardSaveDetails> cardDetails;
 static bool cardImportView = false, cardReadable = false;
 static int cardGridTop = 0, cardImportTop = 0;
-static uint32_t cardFree = 0;
+static uint32_t cardFree = 0, cardTotal = 0;
 static double cardIconStarted = 0;
 static void cardIconsRelease() { for (auto& d : cardDetails) { gfx::imageDestroy(d.iconImage); d.iconImage = nullptr; } }
 static double cardArmedUntil = 0;
@@ -19,7 +19,7 @@ static string cardImportDir() { return string(DATA_DIR) + "/imports"; }
 static void cardDisarm() { cardDeleteArmed = cardFormatArmed = cardImportArmed = false; }
 static void cardScan() {
   cardIconsRelease();
-  cardScanned = true; cardDisarm(); cardEntries.clear(); cardDetails.clear(); cardSave = 0; cardGridTop = 0; cardReadable = false; cardFree = 0;
+  cardScanned = true; cardDisarm(); cardEntries.clear(); cardDetails.clear(); cardSave = 0; cardGridTop = 0; cardReadable = false; cardFree = cardTotal = 0;
   PS2MemoryCard card;
   if (card.open(cardPath())) {
     cardReadable = true;
@@ -37,6 +37,8 @@ static void cardScan() {
       cardDetails.push_back(d);
     }
     cardFree = card.getFreeSpace();
+    const auto info = card.getCardInfo();
+    cardTotal = info.allocatableCount * info.clusterSize;
     std::sort(cardDetails.begin(), cardDetails.end(), [](const CardSaveDetails& a, const CardSaveDetails& b) { return naturalLess(a.title, b.title); });
     for (const auto& entry : cardDetails) cardEntries.push_back(entry.name);
     card.close();
@@ -139,6 +141,32 @@ static void cardDelete() {
   if (!cardOtherSavesUnchanged(temp, cardEntries[cardSave])) { remove(temp.c_str()); showToast("Card check failed; original kept"); return; }
   if (cardCommit(temp)) { cardScan(); showToast("Save deleted; card backup kept"); }
 }
+// Export to a new name, then verify the archive before publishing it.
+static void cardExport() {
+  if (cardSave < 0 || cardSave >= (int)cardEntries.size()) { showToast("Select a save first"); return; }
+  const string dir = string(DATA_DIR) + "/exports";
+  mkdir(dir.c_str(), 0777);
+  const string base = dir + "/" + sanitize(cardEntries[cardSave]);
+  string dest;
+  for (int n = 0; n < 1000; ++n) {
+    const string candidate = base + (n ? "-" + std::to_string(n + 1) : "") + ".psu";
+    if (!exists(candidate) && !exists(candidate + ".new.psu")) { dest = candidate; break; }
+  }
+  if (dest.empty()) { showToast("Could not find a free export name"); return; }
+  PS2MemoryCard card; PS2SaveFile save;
+  if (!card.open(cardPath()) || !card.check() || !card.exportSaveFile("/" + cardEntries[cardSave], save)) {
+    card.close(); showToast("Could not read this save"); return;
+  }
+  card.close();
+  const string temp = dest + ".new.psu";
+  if (!save.save(temp, SaveFormat::EMS)) { remove(temp.c_str()); showToast("Could not export this save"); return; }
+  PS2SaveFile check;
+  bool ok = check.load(temp) && check.getEntries().size() == save.getEntries().size();
+  for (size_t i = 0; ok && i < save.getEntries().size(); ++i)
+    ok = check.getEntries()[i].dirEntry.name == save.getEntries()[i].dirEntry.name && check.getEntries()[i].data == save.getEntries()[i].data;
+  if (!ok || rename(temp.c_str(), dest.c_str()) != 0) { remove(temp.c_str()); showToast("Could not verify or finish the export"); return; }
+  showToast("Save exported to /switch/sw2ps2/exports", 5000);
+}
 static void cardImportFile() {
   if (cardFiles.empty() || cardImport < 0 || cardImport >= (int)cardFiles.size()) { showToast("Add a save to /switch/sw2ps2/imports"); return; }
   const string file = cardImportDir() + "/" + cardFiles[cardImport], temp = cardTemp();
@@ -151,10 +179,23 @@ static void cardImportFile() {
   } else {
     PS2SaveFile save;
     if (!save.load(file)) { showToast("Could not read this save file"); return; }
+    // Each file occupies whole clusters. This lower bound avoids claiming a save will fit:
+    // directory entries can require additional space, which the import checks on the copy.
+    PS2MemoryCard source;
+    if (!source.open(cardPath()) || !source.check()) { source.close(); showToast("Could not read this card"); return; }
+    const auto info = source.getCardInfo();
+    const uint32_t free = source.getFreeSpace(), cluster = info.clusterSize;
+    source.close();
+    uint64_t minimum = 0;
+    if (cluster) for (const auto& entry : save.getEntries()) if (!(entry.dirEntry.mode & DF_DIR))
+      minimum += ((uint64_t)entry.data.size() + cluster - 1) / cluster * cluster;
+    if (minimum > free) { showToast("Not enough free space on this card", 5000); return; }
     if (!cardCopy(cardPath(), temp)) { showToast("Could not copy the card"); return; }
     PS2MemoryCard card;
     if (!card.open(temp) || !card.check() || !card.importSaveFile(save)) {
-      card.close(); remove(temp.c_str()); showToast("Could not import; the save may already exist or the card is full", 5000); return;
+      const string error = card.GetError().GetDescription();
+      card.close(); remove(temp.c_str());
+      showToast(error.find("free clusters") != string::npos ? "Not enough free space on this card" : "Could not import; the save may already exist or the card is full", 5000); return;
     }
     card.close();
     if (!cardOtherSavesUnchanged(temp, "")) { remove(temp.c_str()); showToast("Card check failed; original kept"); return; }

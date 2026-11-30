@@ -37,7 +37,7 @@ static void drawMemoryCards() {
   const float selectorX = cx + 230;
   cardAction("L", "Card 1", selectorX, cy, 155, B_L, cardSlot == 0);
   cardAction("R", "Card 2", selectorX + 165, cy, 155, B_R, cardSlot == 1);
-  string capacity = cardReadable ? std::to_string(cardDetails.size()) + (cardDetails.size() == 1 ? " save  ·  " : " saves  ·  ") + cardSize(cardFree) + " free" : "Card is empty or unformatted";
+  string capacity = cardReadable ? std::to_string(cardDetails.size()) + (cardDetails.size() == 1 ? " save  ·  " : " saves  ·  ") + cardSize(cardTotal >= cardFree ? cardTotal - cardFree : 0) + " used  ·  " + cardSize(cardFree) + " free" : "Card is empty or unformatted";
   buttonTextMid("Memory cards  ·  " + capacity, selectorX + 345, cy, btnH(), 18, col(C_DIM));
   const float areaY = cy + btnH() + 16, footerY = y + height - 78;
   const float gridW = inner * 0.66f, detailX = cx + gridW + 20, detailW = inner - gridW - 20;
@@ -95,8 +95,9 @@ static void drawMemoryCards() {
       }
     }
     float titleY = iy + ih + 8;
-    textMid(gfx::ellipsize(cardDetails[i].title, cellW - 16, 16), tx + 8, titleY, 24, 16, col(C_TEXT), gfx::BOLD);
-    if (cellH > 140) textMid(cardSize(cardDetails[i].size), tx + 8, titleY + 25, 22, 14, col(C_DIM));
+    const float textPad = 16;
+    textMid(gfx::ellipsize(cardDetails[i].title, cellW - 2 * textPad, 16, gfx::BOLD), tx + textPad, titleY, 24, 16, col(C_TEXT), gfx::BOLD);
+    if (cellH > 140) textMid(cardSize(cardDetails[i].size), tx + textPad, titleY + 25, 22, 14, col(C_DIM));
     addHit(tx, ty, cellW, cellH, [i] { cardSave = i; cardDisarm(); });
   }
   addHit(cx, areaY, gridW, areaH, nullptr, [](int rows) { int total = ((int)cardDetails.size() + 3) / 4; cardGridTop = std::max(0, std::min(std::max(0, total - 3), cardGridTop + rows)); touchScrolled = true; });
@@ -115,10 +116,11 @@ static void drawMemoryCards() {
       gfx::text(gfx::ellipsize(row.second, dw, 18), dx, dy, 18, col(C_TEXT)); dy += 39;
     }
   }
-  cardAction("Y", cardDeleteArmed ? "Confirm" : "Delete save", cx, footerY, 220, B_Y, cardDeleteArmed);
-  cardAction("X", "Import", cx + 232, footerY, 170, B_X);
-  cardAction("-", cardFormatArmed ? "Confirm" : "Format card", cx + 414, footerY, 210, B_MINUS, cardFormatArmed);
-  cardAction("B", "Back", cx + 636, footerY, 165, B_B);
+  cardAction("A", "Export", cx, footerY, 165, B_A);
+  cardAction("X", "Import", cx + 177, footerY, 165, B_X);
+  cardAction("Y", cardDeleteArmed ? "Confirm" : "Delete save", cx + 354, footerY, 210, B_Y, cardDeleteArmed);
+  cardAction("-", cardFormatArmed ? "Confirm" : "Format card", cx + 576, footerY, 210, B_MINUS, cardFormatArmed);
+  cardAction("B", "Back", cx + 798, footerY, 165, B_B);
 }
 static void memoryCardsInput(const Nav& ev, u64 pressed) {
   if (cardImportView) {
@@ -144,6 +146,7 @@ static void memoryCardsInput(const Nav& ev, u64 pressed) {
     if (old != cardSave) cardDisarm();
     if (old != cardSave || !touchScrolled) cardKeepVisible();
   }
+  if (pressed & B_A) { cardDisarm(); cardExport(); return; }
   if (pressed & B_X) { cardImportView = true; cardDisarm(); return; }
   if (pressed & B_Y) cardDelete();
   if (pressed & B_MINUS) cardFormat();
