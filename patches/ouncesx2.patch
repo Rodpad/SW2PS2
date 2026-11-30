@@ -1737,9 +1737,9 @@ index 1bac5a4b58..4c7613d1fd 100644
 +// C scanline functions. The ARM64 JIT's code for some of their draws crashed the app (Dark Cloud 2 (Korea): a bilinear
 +// paletted sprite, selector 001192851227904c, the first CPU sprite of its intro; issue #4).
 +extern "C" { thread_local int sw2_swprim_c_scanline = 0; }  // SW2PS2 test only: apply the database's cpuSpriteRenderBW anyway (key "cpuSprite")
-+// SW2PS2: games whose CRC draw hooks (getSkipCount / beforeDraw) crash on the Switch 2. Burnout Revenge
-+// (GSC_BurnoutGames + OI_BurnoutGames) kills the app ~7 s after boot with them; it boots and plays without
-+// (found 2026-11-24; soft protection, the EE recompiler, the IOP thread and memory cards were ruled out).
++// SW2PS2: Burnout Revenge previously crashed with both graphics hooks enabled. The bloom getSkipCount
++// hook removes vertical bands and survived the isolated test; leave only beforeDraw disabled until its
++// stability is established separately (the earlier crash was not isolated to a single hook).
 +static bool Sw2SkipCrcHooks(const GameDatabaseSchema::GameEntry& e)
 +{
 +	return e.name.find("Burnout Revenge") != std::string::npos || e.name_en.find("Burnout Revenge") != std::string::npos;
@@ -1826,7 +1826,7 @@ index 1bac5a4b58..4c7613d1fd 100644
  
  			case GSHWFixId::GetSkipCount:
 +#ifdef __SWITCH__
-+				if (sw2_no_gs_hooks || Sw2SkipCrcHooks(*this))
++				if (sw2_no_gs_hooks)
 +					break;
 +#endif
  				config.GetSkipCountFunctionId = static_cast<s16>(value);

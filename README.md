@@ -143,8 +143,8 @@ SW2PS2 uses the [OunceSX2](https://github.com/nyathea/OunceSX2) core with its ow
   where thread stacks land at random addresses. It is now reserved as soon as the app starts and
   reused by every game; searched for at game start, it was sometimes missing, and the game stayed
   on a black screen.
-- **Burnout Revenge boots.** Two game-database graphics hooks meant for the other Burnout games
-  stopped the hardware renderer on the Switch 2; Burnout Revenge skips them.
+- **Burnout Revenge bloom.** The bloom graphics hook is enabled to remove vertical bands. The
+  separate draw hook remains disabled after earlier crashes while using both hooks.
 - **Loading a state right after boot.** A state load is held until the game itself has
   started; loading while the BIOS was still booting crashed God of War II.
 - **No crash on the way back to hbmenu.** OunceVK 20261118 to 20261123.1 crashed there after
