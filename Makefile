@@ -24,11 +24,11 @@ endif
 
 APP_TITLE	:=	SW2PS2
 APP_AUTHOR	:=	Rodpad
-APP_VERSION	:=	1.6.2-exp.1
+APP_VERSION	:=	1.7.0-exp.1
 
 TARGET		:=	sw2ps2
 BUILD		:=	build
-SOURCES		:=	source sw2ui/source native
+SOURCES		:=	source sw2ui/source native native/mymcpp/common native/mymcpp/formats
 INCLUDES	:=	source sw2ui/source native third_party/ouncesx2-eval/src/3rdparty/libretro
 ROMFS		:=	romfs
 ICON		:=	sw2ps2.jpg
@@ -83,6 +83,7 @@ export VPATH	:=	$(foreach dir,$(SOURCES),$(CURDIR)/$(dir))
 export DEPSDIR	:=	$(CURDIR)/$(BUILD)
 CPPFILES	:=	main.cpp cores.cpp uigfx.cpp audio.cpp bridge_core.cpp boxart.cpp stb_image.cpp
 CPPFILES	+=	armsx2_compat.cpp armsx2_app.cpp
+CPPFILES	+=	PS2MemoryCard.cpp PS2SaveFile.cpp PS2McDir.cpp PS2McEcc.cpp PS2IconSys.cpp PS2Icon.cpp cardicon.cpp Error.cpp sjis.cpp lzari.cpp
 ifeq ($(ARMSX2_VK),1)
 CPPFILES	+=	vkpresent.cpp
 endif

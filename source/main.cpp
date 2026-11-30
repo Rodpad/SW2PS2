@@ -416,7 +416,7 @@ static double exitArmed = 0;
 struct GameVals { int aspect, scale, crop, crt, palette, faces[NFACE], faces2p[NFACE], turbo, volume, filter, corner, cornerSoft, vignette, vignetteSize, curve, shader, signal, boost; };
 struct Running {
   string name, base, stateBase, settingsBase;  // base: <data>/<game> (saves); states and per-game settings in their own folders
-  bool battery = false, perGame = false;
+  bool battery = false, perGame = false, bios = false;
   uint32_t sramHash = 0;
   double sramCheck = 0;
   GameVals globalVals;
@@ -980,7 +980,7 @@ static void scan() {
 
 static void applyEmuOptions() {
   if (!running) return;
-  C->set_audio((int)lround(volumeLevel * 25.6), audioFilter);
+  C->set_audio(256, audioFilter);  // The Switch controls volume.
 }
 
 /* ---------------- Picture geometry and CRT ---------------- */
@@ -1205,10 +1205,13 @@ static string slotLabel(int n) {
   else snprintf(buf, sizeof buf, "%02d/%02d %02d:%02d", d.tm_mday, d.tm_mon + 1, d.tm_hour, d.tm_min);
   return std::to_string(n) + "  " + buf;
 }
+static string pendingStatePreview;
 static void saveState() {
   long len = C->state_save();
   if (!len) { showToast("State save failed: Emulator could not create a save state."); return; }
   if (!writeFile(statePath(stateSlot), C->state_buffer(len), len)) { showToast("State save failed"); return; }
+  pendingStatePreview = statePath(stateSlot) + ".png";
+  remove(pendingStatePreview.c_str());  // An old image must never describe the new state.
   running->slots.set(std::to_string(stateSlot), Json::number((double)time(nullptr) * 1000));
   writeText(slotsPath(), running->slots.dump());
   showToast("Saved to slot " + std::to_string(stateSlot));
@@ -1394,16 +1397,16 @@ static bool relaunchFor(const Rom& rom) {
   quitApp = true;
   return true;
 }
-static void startGame(const Rom& rom) {
-  if (relaunchFor(rom)) return;
+static void startGame(const Rom& rom, bool biosOnly = false) {
+  if (!biosOnly && relaunchFor(rom)) return;
   gameStartedThisProcess = true;
   static string romPath;
-  romPath = rom.dir + "/" + rom.name;
+  romPath = biosOnly ? string() : rom.dir + "/" + rom.name;
   char bios[256];
   char biosPath[512];
   if (!ps2core_find_bios(biosDir.c_str(), biosPath, sizeof biosPath)) {
     const string shown = biosDir.rfind("sdmc:", 0) == 0 ? biosDir.substr(5) : biosDir;
-    showMessage("No PS2 BIOS found.\n\nCopy the BIOS dump from your own PS2 to\n\n    " + shown + "/\n\non the SD card (or choose another folder in Settings -> App -> BIOS folder),\nthen start the game again.", [] { mode = "browser"; });
+    showMessage("No PS2 BIOS found.\n\nCopy the BIOS dump from your own PS2 to\n\n    " + shown + "/\n\non the SD card (or choose another folder in Settings -> App -> BIOS folder),\nthen try again.", [] { mode = "browser"; });
     return;
   }
   {  // the dump may be in a subfolder: the core gets that folder ("/bios/ps2/...", no "sdmc:") and the file's name
@@ -1428,7 +1431,7 @@ static void startGame(const Rom& rom) {
   if (!gpu) ps2core_use_gpu(false, 1, nullptr);
   runningHw = gpu || vulkan;
   ps2core_option("pcsx2_bios", bios);
-  ps2core_option("pcsx2_fastboot", "enabled");
+  ps2core_option("pcsx2_fastboot", biosOnly ? "disabled" : "enabled");
   ps2core_option("pcsx2_renderer", gpu ? "OpenGL" : "Software (SW)");
   ps2core_option("pcsx2_upscale_multiplier", gpu || vulkan ? RESOLUTION_VALUES[res] : "1x (Native)");
   ps2core_option("pcsx2_sw_renderer_threads", "3");
@@ -1479,7 +1482,7 @@ static void startGame(const Rom& rom) {
   // Loading takes a moment: say so.
   gfx::beginFrame(col(C_BG)); gfx::text("Starting " + stripNes(rom.name) + "...", 60, 60, 30, col(C_TEXT)); gfx::endFrame(0);
   gfx::beginFrame(col(C_BG)); gfx::text("Starting " + stripNes(rom.name) + "...", 60, 60, 30, col(C_TEXT));
-  core_rom_name = romPath.c_str();
+  core_rom_name = biosOnly ? nullptr : romPath.c_str();
 #ifdef SW2_VK
   if (vulkan) { std::string err; if (!vkp::prepare(err)) record("vulkan: %s", err.c_str()); }
 #endif
@@ -1492,11 +1495,12 @@ static void startGame(const Rom& rom) {
   }
   NES_RATE = ps2core_fps() > 1 ? ps2core_fps() : 59.94;
   running = new Running();
+  running->bios = biosOnly;
   running->name = rom.name;
   running->base = string(DATA_DIR) + "/" + sanitize(rom.name);
   running->stateBase = string(DATA_DIR) + "/states/" + sanitize(rom.name);
   running->settingsBase = string(DATA_DIR) + "/settings/" + sanitize(rom.name);
-  {  // states and per-game settings once sat beside everything else in <data>: move them to their folders
+  if (!biosOnly) {  // states and per-game settings once sat beside everything else in <data>: move them to their folders
     mkdir((string(DATA_DIR) + "/states").c_str(), 0777); mkdir((string(DATA_DIR) + "/settings").c_str(), 0777);
     auto move = [](const string& from, const string& to) { if (exists(from) && !exists(to) && rename(from.c_str(), to.c_str()) == 0) record("moved %s -> %s", from.c_str(), to.c_str()); };
     for (int n = 1; n <= SLOT_COUNT; n++) {
@@ -1520,26 +1524,28 @@ static void startGame(const Rom& rom) {
   if (C->width() > 0) { W = C->width(); H = C->height(); }
   record("Core %s, battery %d (%d bytes)", C->name, running->battery ? 1 : 0, C->sram_size());
   string t; Json j;
-  if (readText(slotsPath(), t) && Json::parse(t, j) && j.type == Json::OBJ) running->slots = j;
+  if (!biosOnly && readText(slotsPath(), t) && Json::parse(t, j) && j.type == Json::OBJ) running->slots = j;
   stateSlot = autoLoadState ? newestSlot() : 1;
   running->globalVals = gameValues(); running->perGame = false;
-  if (!autoFixedSettings && readText(running->settingsBase + ".settings.json", t) && Json::parse(t, j) && j.type == Json::OBJ) { setGameValuesJson(j); running->perGame = true; }
-  recentGames.erase(std::remove(recentGames.begin(), recentGames.end(), rom.name), recentGames.end());
-  recentGames.insert(recentGames.begin(), rom.name);
-  playHistory.erase(std::remove(playHistory.begin(), playHistory.end(), rom.name), playHistory.end());
-  playHistory.insert(playHistory.begin(), rom.name);
-  const time_t playedAt = time(nullptr);
-  if (playedAt > 0) {
-    lastPlayedDates.set(rom.name, Json::number((double)playedAt));
-    lastPlayedLabels.erase(rom.name);
+  if (!biosOnly && !autoFixedSettings && readText(running->settingsBase + ".settings.json", t) && Json::parse(t, j) && j.type == Json::OBJ) { setGameValuesJson(j); running->perGame = true; }
+  if (!biosOnly) {
+    recentGames.erase(std::remove(recentGames.begin(), recentGames.end(), rom.name), recentGames.end());
+    recentGames.insert(recentGames.begin(), rom.name);
+    playHistory.erase(std::remove(playHistory.begin(), playHistory.end(), rom.name), playHistory.end());
+    playHistory.insert(playHistory.begin(), rom.name);
+    const time_t playedAt = time(nullptr);
+    if (playedAt > 0) {
+      lastPlayedDates.set(rom.name, Json::number((double)playedAt));
+      lastPlayedLabels.erase(rom.name);
+    }
+    if ((int)recentGames.size() > RECENT_MAX) recentGames.resize(RECENT_MAX);
+    saveSettings();
   }
-  if ((int)recentGames.size() > RECENT_MAX) recentGames.resize(RECENT_MAX);
-  saveSettings();
   applyEmuOptions();
   fitPicture(); crtKey.clear(); applyCrt();
   hintUntil = nowMs() + 6000;
   bootedFrames = 0;
-  if (autoLoadState && !autoTest) loadState(true, newestSlot());
+  if (autoLoadState && !autoTest && !biosOnly) loadState(true, newestSlot());
   resetClock(); mode = "running"; comboLatch = true;
   resetRewind(); emuAcc = 0; ffLatched = false; fastForward = false;
   setAudioRatio(1); setOutputTempo(1); resetAudioMeasurements();
@@ -1554,7 +1560,7 @@ static void quitGame() {
   pendingLoadSlot = 0;
   if (sw2ax_crash_watch) sw2ax_crash_watch(0);  // a test's crash watch ends with its game
   if (!running) return;
-  flushPlaytime(running->name);
+  if (!running->bios) flushPlaytime(running->name);
   saveSram(true);
   C->unload();
   appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
@@ -1713,7 +1719,7 @@ static MenuItem opt(const string& l, std::function<vector<string>()> c, std::fun
 }
 static bool settingsOnBack = false, menuOnBack = false;  // the cursor is on the tab row's Back button
 static bool menuHasTabs = false;  // the main in-game menu: its categories show as tabs (L / R)
-static const vector<string> MENU_CATS = {"Game", "Emulation", "Picture", "Controls"};
+static const vector<string> MENU_CATS = {"Game", "Emulation", "Picture", "Effects", "Controls"};
 static int menuCat = 0;  // menuIndex -1: the cursor is on the category tabs
 static void showMenuItems(const string& title, const vector<MenuItem>& items) { menuItems = items; menuTitle = title; menuIndex = 0; menuTop = 0; menuHasTabs = false; }
 static bool captureRequested = false;
@@ -1812,6 +1818,8 @@ static void applyBlendingLive() {
 static void openRemap(int player, bool forGame);
 static void pairControllers();
 // The main in-game menu's rows for one category (adv: with the advanced ones).
+#include "menuorder.inc"
+
 static vector<MenuItem> menuItemsFor(int cat, bool adv) {
   vector<MenuItem> items = {
       act("Resume", [] { closeMenu(); }),
@@ -1820,7 +1828,7 @@ static vector<MenuItem> menuItemsFor(int cat, bool adv) {
       opt("Slot", [] { vector<string> a; for (int n = 1; n <= SLOT_COUNT; n++) a.push_back(slotLabel(n)); return a; },
           [] { return stateSlot - 1; }, [](int v) { stateSlot = v + 1; }),
       act("Reset", [] { C->reset(0); closeMenu(); showToast("Reset"); }),
-      act("Quit game", [] { quitGame(); }),
+      act(running->bios ? "Exit BIOS" : "Quit game", [] { quitGame(); }),
       opt("Run-ahead", [] { return RUN_AHEADS; }, [] { return runAhead; }, [](int v) { runAhead = v; }, saveSettings),
       opt("Stats", [] { return STATS_LEVELS; }, [] { return statsLevel; }, [](int v) { statsLevel = v; }, [] { resetGraph(); saveSettings(); }),
       opt("Widescreen", [] { return OFF_ON; }, [] { return contains(widescreenGames, running->name) ? 1 : 0; },
@@ -1890,24 +1898,27 @@ static vector<MenuItem> menuItemsFor(int cat, bool adv) {
   };
   {
     vector<MenuItem> kept;
-    static const vector<string> EMU = {"PS2 CPU speed", "PS2 CPU cycle skip", "GPU readbacks", "Blending accuracy", "Switch 2 CPU clock", "Resolution", "Widescreen", "Stats"};
-    static const vector<string> PIC = {"Aspect", "Scale", "Overscan", "Signal", "Shader", "Brightness boost", "Curvature", "Corner radius", "Corner softness",
-                                       "Vignette", "Vignette size", "Settings for"};
+    static const vector<string> EMU = {"PS2 CPU speed", "PS2 CPU cycle skip", "GPU readbacks", "Blending accuracy", "Switch 2 CPU clock", "Stats"};
+    static const vector<string> PIC = {"Resolution", "Aspect", "Scale", "Overscan", "Settings for", "Widescreen"};
+    static const vector<string> EFFECTS = {"Signal", "Shader", "Brightness boost", "Curvature", "Corner radius", "Corner softness", "Vignette", "Vignette size"};
     static const vector<string> CTL = {"Pair controllers", "Player 1 buttons", "Player 2 buttons", "Multitap (players 3-4)", "Player 3 buttons", "Player 4 buttons", "Use Settings buttons", "Reset buttons to standard"};
-    auto catOf = [](const string& l) { return contains(EMU, l) ? 1 : contains(PIC, l) ? 2 : contains(CTL, l) ? 3 : 0; };
+    auto catOf = [](const string& l) { return contains(EMU, l) ? 1 : contains(PIC, l) ? 2 : contains(EFFECTS, l) ? 3 : contains(CTL, l) ? 4 : 0; };
     const bool ownLayout = running && gamePadMaps.count(running->name), multitap = running && multitapFor(running->name);
-    for (auto& m : items) if (m.label != "Run-ahead" && (m.label != "Use Settings buttons" || ownLayout) &&
+    for (auto& m : items) if ((!running->bios || (m.label != "Slot" && m.label != "Save state" && m.label != "Load state" && m.label != "Cheats..." && m.label != "Widescreen" && m.label != "Settings for" && m.label != "PS2 CPU speed" && m.label != "PS2 CPU cycle skip" && m.label != "GPU readbacks" && m.label != "Blending accuracy" && m.label != "Resolution" && m.label != "Player 1 buttons" && m.label != "Player 2 buttons" && m.label != "Player 3 buttons" && m.label != "Player 4 buttons" && m.label != "Use Settings buttons" && m.label != "Reset buttons to standard" && m.label != "Multitap (players 3-4)")) && m.label != "Run-ahead" && (m.label != "Use Settings buttons" || ownLayout) &&
                              (multitap || (m.label != "Player 3 buttons" && m.label != "Player 4 buttons")) && (adv || !contains(ADVANCED_MENU, m.label)) && catOf(m.label) == cat) kept.push_back(m);
     items = kept;
   }
+  static const vector<string> biosGameOrder = {"Resume", "Exit BIOS", "Reset", "Save screenshot", "Advanced options"};
+  orderMenuItems(items, running->bios && cat == 0 ? biosGameOrder : menuPriority(cat == 3 ? 2 : cat == 4 ? 3 : cat, false));
   return items;
 }
 // The fixed number of rows the tabbed menu is sized for: its largest category with every
 // advanced row shown, so switching category or showing / hiding advanced never resizes it.
 static int menuFixedRows() {
-  static int rows = 0;
-  if (!rows) for (int c = 0; c < (int)MENU_CATS.size(); c++) rows = std::max(rows, (int)menuItemsFor(c, true).size());
-  return rows;
+  static int rows[2] = {0, 0};
+  const int which = running && running->bios ? 1 : 0;
+  if (!rows[which]) for (int c = 0; c < (int)MENU_CATS.size(); c++) rows[which] = std::max(rows[which], (int)menuItemsFor(c, true).size());
+  return rows[which];
 }
 static void openMenu() {
   showMenuItems(stripNes(running->name), menuItemsFor(menuCat, showAdvanced));
@@ -1997,6 +2008,8 @@ static bool resetMapArmed = false;
 static void openCredits();  // (credits.inc)
 static bool settingsByA = false;  // the row's action came from A (not left/right): for rows that do something
 struct SettingItem { string label; std::function<vector<string>()> choices; std::function<int()> get; std::function<void(int)> set; };
+#include "memcards.inc"
+
 static vector<SettingItem> settingsItems() {
   return {
       {"ROM folder", [] { return vector<string>{romDir.rfind("sdmc:", 0) == 0 ? romDir.substr(5) : romDir}; }, [] { return 0; }, [](int) { openFolderPicker(); }},
@@ -2016,6 +2029,8 @@ static vector<SettingItem> settingsItems() {
       {"On-screen Menu button", [] { return MENU_BUTTON_MODES; }, [] { return menuButtonMode; }, [](int v) { menuButtonMode = v; }},
       {"UI size", [] { return vector<string>{"Compact", "Normal"}; }, [] { return touchControls ? 1 : 0; }, [](int v) { touchControls = v != 0; ROW_H = touchControls ? 72 : 40; }},
       {"BIOS folder", [] { return vector<string>{biosDir.rfind("sdmc:", 0) == 0 ? biosDir.substr(5) : biosDir}; }, [] { return 0; }, [](int) { openFolderPicker(true); }},
+      {"Start PS2 BIOS", [] { return vector<string>{"Press {A}"}; }, [] { return 0; }, [](int) { if (settingsByA) startGame(Rom{"PS2 BIOS", ""}, true); }},
+      {"Memory cards", [] { return vector<string>{"Press {A}"}; }, [] { return 0; }, [](int) { if (settingsByA) openMemoryCards(); }},
       {"Resolution", [] { return RESOLUTIONS; }, [] { return ps2Resolution; }, [](int v) { ps2Resolution = v; }},
       {"Emulated CPU speed (next start)", [] { return EE_SPEEDS; }, [] { return ps2EeSpeed; }, [](int v) { ps2EeSpeed = v; }},
       {"Emulated CPU cycle skip (next start)", [] { return CYCLE_SKIPS; }, [] { return ps2CycleSkip; }, [](int v) { ps2CycleSkip = v; }},
@@ -2052,7 +2067,6 @@ static vector<SettingItem> settingsItems() {
       {"Auto-load save state", [] { return OFF_ON; }, [] { return autoLoadState ? 1 : 0; }, [](int v) { autoLoadState = v != 0; }},
       {"Pause in menu", [] { return OFF_ON; }, [] { return pauseInMenu ? 1 : 0; }, [](int v) { pauseInMenu = v != 0; }},
       {"Dim game in menu", [] { return OFF_ON; }, [] { return dimInMenu ? 1 : 0; }, [](int v) { dimInMenu = v != 0; }},
-      {"Volume", [] { return VOLUMES; }, [] { return volumeLevel; }, [](int v) { volumeLevel = v; }},
       {"Audio filter", [] { return FILTERS; }, [] { return audioFilter; }, [](int v) { audioFilter = v; }},
       {"Turbo speed", [] { return TURBO_RATES; }, [] { return turboRate; }, [](int v) { turboRate = v; }},
       {"Button mapping for", [] { return vector<string>{"Player 1", "Player 2"}; }, [] { return remapPlayer; }, [](int v) { remapPlayer = v; }},
@@ -2067,13 +2081,15 @@ static vector<SettingItem> settingsItems() {
 static vector<SettingItem> SETTINGS_ITEMS;
 static bool resetArmed = false;
 // Settings come in categories, cycled with L / R like the game list's tabs.
-static const vector<string> SETTINGS_CATS = {"Emulation", "Picture", "Sound & controls", "App"};
+static const vector<string> SETTINGS_CATS = {"Emulation", "Picture", "Effects", "Controls", "Library", "App"};
 static int settingsCat = 0;  // settingsIndex -1: the cursor is on the category tabs
 static int settingsCatOf(const string& label) {
-  static const vector<string> EMU = {"Resolution", "Emulated CPU speed (next start)", "Emulated CPU cycle skip (next start)", "Switch 2 CPU clock (next start)", "Auto-load save state"};
-  static const vector<string> PIC = {"Aspect", "Scale", "Overscan", "Signal", "Shader", "Brightness boost", "Curvature", "Corner radius", "Corner softness", "Vignette", "Vignette size", "Display", "Frame delay (60 Hz)"};
-  static const vector<string> SND = {"Volume", "Audio buffer", "Vibration", "Pair controllers", "Player 1 buttons", "Player 2 buttons", "Multitap (players 3-4)", "Player 3 buttons", "Player 4 buttons", "Reset button mapping"};
-  return contains(EMU, label) ? 0 : contains(PIC, label) ? 1 : contains(SND, label) ? 2 : 3;  // the rest: App
+  static const vector<string> EMU = {"Emulated CPU speed (next start)", "Emulated CPU cycle skip (next start)", "Switch 2 CPU clock (next start)", "Auto-load save state", "Audio buffer", "Frame delay (60 Hz)"};
+  static const vector<string> PIC = {"Resolution", "Aspect", "Scale", "Overscan", "Display"};
+  static const vector<string> EFFECTS = {"Signal", "Shader", "Brightness boost", "Curvature", "Corner radius", "Corner softness", "Vignette", "Vignette size"};
+  static const vector<string> CTL = {"Vibration", "Pair controllers", "Player 1 buttons", "Player 2 buttons", "Multitap (players 3-4)", "Player 3 buttons", "Player 4 buttons", "Reset button mapping"};
+  static const vector<string> LIBRARY = {"ROM folder", "Game list view", "Game details panel", "Game names", "Download missing box art and descriptions", "Download all box art and descriptions"};
+  return contains(EMU, label) ? 0 : contains(PIC, label) ? 1 : contains(EFFECTS, label) ? 2 : contains(CTL, label) ? 3 : contains(LIBRARY, label) ? 4 : 5;
 }
 static vector<SettingItem> settingsFor(int cat, bool adv);
 static void rebuildSettings() {
@@ -2089,8 +2105,8 @@ static int settingsFixedRows() {
 }
 static vector<SettingItem> settingsFor(int cat, bool adv) {
   vector<SettingItem> items;
-  if (cat == 3) for (auto& it : settingsItems()) if (it.label == "Theme") items.push_back(it);  // App's first rows
-  if (cat == 3) items.push_back({"Advanced options", [] { return vector<string>{"Hidden", "Shown"}; }, [] { return showAdvanced ? 1 : 0; },
+  if (cat == 5) for (auto& it : settingsItems()) if (it.label == "Theme") items.push_back(it);  // App's first rows
+  if (cat == 5) items.push_back({"Advanced options", [] { return vector<string>{"Hidden", "Shown"}; }, [] { return showAdvanced ? 1 : 0; },
                                  [](int v) { showAdvanced = v != 0; rebuildSettings(); }});
   // Not on this core: run-ahead, rewind, fast-forward, turbo and button remapping.
   static const vector<string> NOT_HERE = {"Run-ahead", "Rewind (hold ZL)", "Fast-forward", "Fast-forward speed", "Turbo speed", "Button mapping for", "Audio filter",
@@ -2098,16 +2114,20 @@ static vector<SettingItem> settingsFor(int cat, bool adv) {
   for (auto& it : settingsItems())
     if (!contains(NOT_HERE, it.label) && (adv || !contains(ADVANCED_SETTINGS, it.label)) && settingsCatOf(it.label) == cat && it.label != "Theme" && it.label != "Debug logging" &&
         (multitapDefault || (it.label != "Player 3 buttons" && it.label != "Player 4 buttons"))) items.push_back(it);
-  if (adv && cat == 3) for (auto& it : settingsItems()) if (it.label == "Debug logging") items.push_back(it);
-  if (adv && cat == 3)
+  if (adv && cat == 5) for (auto& it : settingsItems()) if (it.label == "Debug logging") items.push_back(it);
+  if (adv && cat == 5)
     items.push_back({"Reset all settings", [] { return vector<string>{"Press {A}", "Press {A} again to confirm"}; }, [] { return resetArmed ? 1 : 0; },
                      [](int v) { if (resetArmed) { resetArmed = false; resetAllSettings(); gfx::setHighRefresh(displayMode == 1); rebuildSettings(); settingsIndex = 0; settingsTop = 0; showToast("All settings reset to defaults"); } else resetArmed = true; }});
-  if (cat == 3) items.push_back({"Licences & credits", [] { return vector<string>{"Press {A}"}; }, [] { return 0; }, [](int) { if (settingsByA) openCredits(); }});
-  if (cat == 3) items.push_back({"Version", [] { return vector<string>{"v" APP_VERSION}; }, [] { return 0; }, nullptr});  // shown, not changeable
+  if (cat == 5) items.push_back({"Licences & credits", [] { return vector<string>{"Press {A}"}; }, [] { return 0; }, [](int) { if (settingsByA) openCredits(); }});
+  if (cat == 5) items.push_back({"Version", [] { return vector<string>{"v" APP_VERSION}; }, [] { return 0; }, nullptr});  // shown, not changeable
+  static const vector<string> libraryOrder = {"Game list view", "Game details panel", "Game names", "Download missing box art and descriptions", "Download all box art and descriptions", "ROM folder"};
+  static const vector<string> appOrder = {"Theme", "UI size", "Memory cards", "Start PS2 BIOS", "BIOS folder", "On-screen Menu button", "Pause in menu", "Dim game in menu", "Advanced options", "Debug logging", "Reset all settings", "Licences & credits", "Version"};
+  orderMenuItems(items, cat == 4 ? libraryOrder : cat == 5 ? appOrder : menuPriority(cat == 2 ? 1 : cat == 3 ? 2 : cat, true));
   return items;
 }
 
 #include "widgets.inc"  // (shared: sw2ui/source)
+#include "memcardsdraw.inc"
 #include "artpanel.inc"  // (shared: sw2ui/source)
 #include "browser.inc"  // (shared: sw2ui/source)
 #define SET_ROW_H ROW_H  // as the game list's rows (live: follows Larger spacing for touch)
@@ -2213,6 +2233,15 @@ static void drawStatsBar() {
 
 static void openMenu();
 static void drawGame(bool dim) {
+  if (running && !pendingStatePreview.empty() && mode == "running") {
+    gfx::pictureDrawClean(picture, picX, picY, picW, picH, picCX, picCY, picCW, picCH);
+    const string temporary = pendingStatePreview + ".new";
+    if (gfx::screenshotThumbnail(temporary.c_str())) {
+      if (rename(temporary.c_str(), pendingStatePreview.c_str()) != 0) remove(temporary.c_str());
+    } else remove(temporary.c_str());
+    pendingStatePreview.clear();
+    gfx::beginFrame(gfx::Color{0, 0, 0, 1});
+  }
   if (running) gfx::pictureDraw(picture, picX, picY, picW, picH, picCX, picCY, picCW, picCH);
   drawStatsBar();
   if (autoTest && !autoWaiting && running && !autoLabel.empty()) {
@@ -2580,7 +2609,7 @@ static int autoTuneTest = -1;  // test runs: "autotune": true shows the notice (
 // Tell the player once per session which settings help; change nothing ourselves -- a lower CPU
 // speed can cost the game frames, so the trade is theirs to make.
 static void slowdownNotice(double t) {
-  if (!running || !sw2ax_speed || mode != "running" || slowNoticeShown) return;
+  if (!running || running->bios || !sw2ax_speed || mode != "running" || slowNoticeShown) return;
   if (autoTest && autoTuneTest != 1) return;
   if (t < tuneQuietUntil) return;
   const double speed = sw2ax_speed() / 100.0;
@@ -2898,7 +2927,7 @@ static u64 autoButtonBits(const string& n) {
   return 0;
 }  // run numbers before an app restart (test screenshots are named by run)  // this .nro, for restarting between test games
 static int autoRun = 0;
-static void startGame(const Rom& rom);
+static void startGame(const Rom& rom, bool biosOnly);
 static int autoShaderPrev = -1;  // the player's shader while a test run overrides it
 static int autoAudioBufferDefault = 1;
 static int autoDisplayDefault = 1;
@@ -3006,8 +3035,11 @@ static bool autoStartRun() {
     for (auto& kv : autoOptions) what += ", " + kv.first + "=" + kv.second;
     autoLabel = "Test " + std::to_string(autoRun + 1) + " of " + std::to_string(total) + " (" + std::to_string((int)seconds) + " s): " + what;
   }
-  const Rom* found = nullptr;
-  if (g && g->isStr()) for (auto& r : allRoms) if (r.name == g->s) found = &r;
+  const Json* biosFlag = j->get("bios");
+  const bool testBios = biosFlag && biosFlag->isBool() && biosFlag->b;
+  Rom biosRom{"PS2 BIOS", ""};
+  const Rom* found = testBios ? &biosRom : nullptr;
+  if (!testBios && g && g->isStr()) for (auto& r : allRoms) if (r.name == g->s) found = &r;
   record("autotest: run %d: game '%s' %s, slot %d, %.0f s, %s", autoRun, g && g->isStr() ? g->s.c_str() : "", found ? "found" : "NOT FOUND", slot, seconds, j->dump().c_str());
   if (autoFixedSettings)
     record("autotest: fixed settings, readbacks %s, display %s, frame delay %d ms, audio buffer %s%s%s",
@@ -3018,7 +3050,7 @@ static bool autoStartRun() {
            sw2_audio_panic_refill ? "" : ", audioSmooth on");
   if (!found) return false;
   Rom rom = *found;
-  startGame(rom);
+  startGame(rom, testBios);
   if (!running) { record("autotest: the game did not start: %s", messageText.c_str()); return false; }
   if (slot > 0) loadState(false, slot);
   if (const Json* sh = j->get("shader")) if (sh->isNum()) {  // picture shader for this run (0 = none), not saved
@@ -3267,6 +3299,8 @@ static void handleUi(u64 bits) {
       if (ev.down) { if (roms.empty()) focusArea = "tabs"; else { focusArea = "list"; selected = 0; } }  // round: the first game
       if ((pressed & B_A) && (game || btnIndex > 1)) pressFooter(FOOT_IDS[btnIndex]);
     }
+  } else if (mode == "memcards") {
+    memoryCardsInput(ev, pressed);
   } else if (mode == "folders") {
     int total = pickRows(), up = pickAtRoot() ? 0 : 1;
     if (ev.up) pickSel = (pickSel - 1 + total) % total;
@@ -3418,7 +3452,7 @@ static void maybeAskArt() {
   for (const Rom& r : allRoms) if (!hasInfoFile(r.name)) { missing = true; break; }  // (from the folder's listing)
   if (!missing || !internetConnected()) return;
   artAsked = true; saveSettings();
-  showQuestion("Some of your games have no box art or description yet.\n\nDownload them now from ScreenScraper? It needs an internet connection and takes a few seconds a game. You can also do it later in Settings > App.",
+  showQuestion("Some of your games have no box art or description yet.\n\nDownload them now from ScreenScraper? It needs an internet connection and takes a few seconds a game. You can also do it later in Settings > Library.",
                "Download", "Not now", [] { startBoxArt(false); }, nullptr);
 }
 
@@ -3908,6 +3942,7 @@ int main(int argc, char** argv) {
       if (mode == "menu") drawMenu();
       if (mode == "remap") { if (dimInMenu) gfx::rect(0, 0, gfx::UI_W, gfx::UI_H, gfx::Color{0, 0, 0, 0.6f}); drawRemap(); }
     } else if (mode == "settings") drawSettings();
+    else if (mode == "memcards") drawMemoryCards();
     else if (mode == "credits") drawCredits();
     else if (mode == "remap") drawRemap();
     else if (mode == "folders") drawFolderPicker();
@@ -3993,9 +4028,9 @@ int main(int argc, char** argv) {
     lastSwap = after;
     if (!vrrNext && lastGapForFree > 3 && lastGapForFree < 40) freeTickMs = freeTickMs ? freeTickMs + (lastGapForFree - freeTickMs) * 0.05 : lastGapForFree;
     pollDisplay(after);
-    if (!autoTest && running && (mode == "running" || (mode == "menu" && !pauseInMenu)))
+    if (!autoTest && running && !running->bios && (mode == "running" || (mode == "menu" && !pauseInMenu)))
       playAccumSec += std::min(loopGapMs, 100.0) / 1000.0;
-    if (running && after - playSavedAt >= 300000) { playSavedAt = after; flushPlaytime(running->name); }
+    if (running && !running->bios && after - playSavedAt >= 300000) { playSavedAt = after; flushPlaytime(running->name); }
     swapAcc += gfx::swapMs; waitAcc += gfx::waitMs; swapN++; if (gfx::swapMs > swapMax) swapMax = gfx::swapMs;
     updateStats(after);
   }
@@ -4004,9 +4039,11 @@ int main(int argc, char** argv) {
   if (autoAgent) remove((string(DATA_DIR) + "/autotest.heartbeat").c_str());
   if (sw2ax_list_threads) sw2ax_list_threads("after the last game was unloaded");
   if (sw2ax_exit_trace) sw2ax_exit_trace("main: game unloaded, shutting down");
+  cardIconsRelease();
   coverLoaderStop();  // the cover decoding thread ends too
   boxart::stop();  // a download in progress: cancelled, its thread ended before the program is (its game is redone next time)
   saveSettings();
+  clearStatePreview();
   gfx::imageDestroy(graphImage);
   gfx::pictureDestroy(picture);
   audio::shutdown();

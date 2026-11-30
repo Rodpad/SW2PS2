@@ -1,5 +1,9 @@
 SW2PS2 - third-party notices
 
+myMCpp card management code, copyright 2025-2026 SternXD, GPL-3.0-or-later.
+Source: https://github.com/PCSX2/myMCpp
+See myMCpp-GPL-3.0.txt for the full licence.
+
 SW2PS2 is free software under the GNU General Public License v3 or later. It includes the
 components below, each under its own licence; their notices follow. Full source:
 https://github.com/Rodpad/SW2PS2
