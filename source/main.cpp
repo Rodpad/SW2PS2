@@ -40,6 +40,7 @@ extern int sw2_osd_stats;  // native/armsx2_compat.cpp
 #endif
 #include "json.h"
 #include "boxart.h"
+#include "updater.h"
 extern "C" unsigned char* stbi_load(const char* filename, int* x, int* y, int* comp, int req_comp);
 extern "C" void stbi_image_free(void* retval_from_stbi_load);
 extern "C" int stbi_info(const char* filename, int* x, int* y, int* comp);
@@ -425,6 +426,9 @@ static vector<string> widescreenGames;  // games shown at 16:9, with the core's 
 // (from its next start) and a 16:9 picture. Progressive Scan: its no-interlacing patch, if it has one
 // (from its next start). widescreenGames: games turned on before the hack became a picture setting.
 static bool widescreenHack = false, progressiveHack = false;
+// Settings -> App -> Updates: which GitHub releases the app updates itself from (updater, SW2UI).
+// 0 Stable (full releases), 1 Preview (experimental builds too); -1: not chosen yet, follows this build.
+static int updateChannel = -1;
 // Picture -> Anti-aliasing: Off / SMAA (SW2UI's picture pass on the frame at the internal resolution, before
 // our shaders; finds edges by their shape, so edges are smoothed with little blur). Off by default. Applies at
 // once; all games or per game, like the hacks. (The core's FXAA was tried and dropped: SMAA looks better, and
@@ -719,7 +723,7 @@ static Json settingsJson(const GameVals& g) {
   { Json vu = Json::object(); for (auto& kv : gameVu0) if (kv.second) vu.set(kv.first, Json::number(kv.second)); j.set("gameVu0", vu); }
   { Json b = Json::object(); for (auto& kv : gameBlending) if (kv.second) b.set(kv.first, Json::number(kv.second)); j.set("gameBlending", b); }
   { Json r = Json::object(), k = Json::object(); for (auto& kv : gameRate) if (kv.second) r.set(kv.first, Json::number(kv.second)); for (auto& kv : gameSkip) if (kv.second) k.set(kv.first, Json::number(kv.second)); j.set("gameRate", r); j.set("gameSkip", k);
-    Json rs = Json::object(); for (auto& kv : gameRes) if (kv.second) rs.set(kv.first, Json::number(kv.second)); j.set("gameRes", rs); j.set("res1x", Json::boolean(true)); j.set("res3x", Json::boolean(true)); j.set("debugLog", Json::boolean(debugLog)); j.set("touch", Json::boolean(touchControls)); j.set("menuButton", Json::number(menuButtonMode)); j.set("detailsPanel", Json::boolean(detailsPanel)); j.set("gridView", Json::boolean(gridView)); j.set("artAsked", Json::boolean(artAsked)); j.set("gameTitles", Json::boolean(gameTitles)); j.set("theme", Json::number(themeIndex)); j.set("themeName", Json::string(THEMES[themeIndex].name));
+    Json rs = Json::object(); for (auto& kv : gameRes) if (kv.second) rs.set(kv.first, Json::number(kv.second)); j.set("gameRes", rs); j.set("res1x", Json::boolean(true)); j.set("updateChannel", Json::number(updateChannel)); j.set("res3x", Json::boolean(true)); j.set("debugLog", Json::boolean(debugLog)); j.set("touch", Json::boolean(touchControls)); j.set("menuButton", Json::number(menuButtonMode)); j.set("detailsPanel", Json::boolean(detailsPanel)); j.set("gridView", Json::boolean(gridView)); j.set("artAsked", Json::boolean(artAsked)); j.set("gameTitles", Json::boolean(gameTitles)); j.set("theme", Json::number(themeIndex)); j.set("themeName", Json::string(THEMES[themeIndex].name));
     for (int pl = 0; pl < 4; pl++) { Json m = Json::array(); for (int i = 0; i < 16; i++) m.a.push_back(Json::number(padMap[pl][i])); j.set("padMap" + std::to_string(pl + 1), m); }
     j.set("multitap", Json::boolean(multitapDefault));
     { Json g = Json::object(); for (auto& kv : gameMultitap) g.set(kv.first, Json::boolean(kv.second)); j.set("gameMultitap", g); }
@@ -786,6 +790,7 @@ static void applySettingsJson(const Json& v) {
   }
   if (!v.get("zfastDefault") && shader == 2) shader = 6;  // zfast CRT became the default shader (2026-11-19); once, for settings saved on the old default
   if (const Json* d = v.get("debugLog")) if (d->isBool()) debugLog = d->b;
+  updateChannel = pick(v.get("updateChannel"), 2, -1);
   if (const Json* d = v.get("touch")) if (d->isBool()) touchControls = d->b;
   menuButtonMode = pick(v.get("menuButton"), MENU_BUTTON_MODES.size(), menuButtonMode);
   if (const Json* d = v.get("detailsPanel")) if (d->isBool()) detailsPanel = d->b;
@@ -1507,6 +1512,17 @@ static Result safeSetNextLoad(const string& path) {
 }
 static bool gameStartedThisProcess = false;
 static string appSelfPath;
+// Self-update (Settings -> App): the chosen channel, or this build's own kind.
+static int effectiveUpdateChannel() { return updateChannel >= 0 ? updateChannel : (strstr(APP_VERSION, "-") ? 1 : 0); }
+static const char* channelName(int c) { return c == 1 ? "Preview" : "Stable"; }
+static bool updateScreen = false;  // the update's boxes are showing (from the check to the end), over the game list
+static void leaveUpdate() { updateScreen = false; mode = "settings"; }
+static string updateRowValue() {
+  const updater::Status u = updater::status();
+  if (u.phase == updater::CHECKING) return "Checking...";
+  if (u.phase == updater::DOWNLOADING) return u.size ? "Downloading " + std::to_string((int)(u.got * 100 / u.size)) + "%" : "Downloading...";
+  return "Press {A}";
+}
 static bool relaunchFor(const Rom& rom) {
   // Off: kaiHEN 20261117.1's loader sometimes drops to HOME when a program returns and the next is
   // loaded, so the next game now starts in this process (the core reuses its memory areas).
@@ -2195,6 +2211,11 @@ static vector<SettingItem> settingsItems() {
       {"Download all box art and descriptions", [] { return vector<string>{boxart::status().running && boxArtRow == 1 ? boxArtProgress() : string("Press {A}")}; }, [] { return 0; },
        [](int) { if (settingsByA && !boxart::status().running) startBoxArt(true); }},
       {"On-screen Menu button", [] { return MENU_BUTTON_MODES; }, [] { return menuButtonMode; }, [](int v) { menuButtonMode = v; }},
+      {"Updates", [] { return vector<string>{"Stable", "Preview"}; }, [] { return effectiveUpdateChannel(); },
+       [](int v) { updateChannel = v;
+                   showToast(v == 1 ? "Preview: new features as soon as they are ready; less tested" : "Stable: tested versions only", 3500); }},
+      {"Check for updates", [] { return vector<string>{updateRowValue()}; }, [] { return 0; },
+       [](int) { if (!settingsByA) return; if (updater::check((updater::Channel)effectiveUpdateChannel())) { updateScreen = true; mode = "updating"; } }},
       {"UI size", [] { return vector<string>{"Compact", "Normal"}; }, [] { return touchControls ? 1 : 0; }, [](int v) { touchControls = v != 0; ROW_H = touchControls ? 72 : 40; }},
       {"BIOS folder", [] { return vector<string>{biosDir.rfind("sdmc:", 0) == 0 ? biosDir.substr(5) : biosDir}; }, [] { return 0; }, [](int) { openFolderPicker(true); }},
       {"Start PS2 BIOS", [] { return vector<string>{"Press {A}"}; }, [] { return 0; }, [](int) { if (settingsByA) startGame(Rom{"PS2 BIOS", ""}, true); }},
@@ -2292,7 +2313,7 @@ static vector<SettingItem> settingsFor(int cat, bool adv) {
   if (cat == 5) items.push_back({"Licences & credits", [] { return vector<string>{"Press {A}"}; }, [] { return 0; }, [](int) { if (settingsByA) openCredits(); }});
   if (cat == 5) items.push_back({"Version", [] { return vector<string>{"v" APP_VERSION}; }, [] { return 0; }, nullptr});  // shown, not changeable
   static const vector<string> libraryOrder = {"Game list view", "Game details panel", "Game names", "Download missing box art and descriptions", "Download all box art and descriptions", "ROM folder"};
-  static const vector<string> appOrder = {"Theme", "UI size", "Memory cards", "Start PS2 BIOS", "BIOS folder", "On-screen Menu button", "Pause in menu", "Dim game in menu", "Advanced options", "Debug logging", "Reset all settings", "Licences & credits", "Version"};
+  static const vector<string> appOrder = {"Theme", "UI size", "Stats", "Memory cards", "Start PS2 BIOS", "BIOS folder", "On-screen Menu button", "Pause in menu", "Dim game in menu", "Advanced options", "Debug logging", "Reset all settings", "Licences & credits", "Updates", "Check for updates", "Version"};
   orderMenuItems(items, cat == 4 ? libraryOrder : cat == 5 ? appOrder : menuPriority(cat == 2 ? 1 : cat == 3 ? 2 : cat, true));
   return items;
 }
@@ -3610,6 +3631,8 @@ static void handleUi(u64 bits) {
       if (menuHasTabs) closeMenu();
       else openMenu();
     }
+  } else if (mode == "updating") {  // the progress box: B cancels
+    if (pressed & B_B) { updater::abort(); leaveUpdate(); showToast("Update cancelled", 2500); }
   } else if (mode == "message") {
     if (messageAsk) {
       if (pressed & B_LEFT) messageChoice = 0;
@@ -3634,6 +3657,74 @@ static void maybeAskArt() {
   artAsked = true; saveSettings();
   showQuestion("Some of your games have no box art or description yet.\n\nDownload them now from ScreenScraper? It needs an internet connection and takes a few seconds a game. You can also do it later in Settings > Library.",
                "Download", "Not now", [] { startBoxArt(false); }, nullptr);
+}
+
+// Self-update's boxes, from the check to the end (questions included), are drawn over the game list; the
+// progress box (mode "updating"): checking, then the download's bar. Settings comes back when it is over.
+static void drawUpdating() {
+  const updater::Status u = updater::status();
+  gfx::rect(0, 0, gfx::UI_W, gfx::UI_H, gfx::Color{0, 0, 0, 0.75f});
+  addHit(0, 0, gfx::UI_W, gfx::UI_H, [] {});  // the game list behind it takes no taps
+  const float w = 760, h = 230, x = (gfx::UI_W - w) / 2, y = roundf((gfx::UI_H - h) / 2);
+  gfx::rect(x, y, w, h, col(C_PANEL), 14, 1, col(C_LINE));
+  const bool dl = u.phase == updater::DOWNLOADING || u.phase == updater::DOWNLOADED;
+  const string title = u.phase == updater::DOWNLOADED ? "Installing " + updater::friendlyVersion(u.latestVersion) + "..." :
+                       dl ? "Downloading " + updater::friendlyVersion(u.latestVersion) : "Checking for updates...";
+  textMid(title, x + 30, y + 24, 40, 24, col(C_TEXT), gfx::BOLD);
+  const float bx = x + 30, by = y + 86, bw = w - 60, bh = 26;
+  gfx::rect(bx, by, bw, bh, col(C_BG), bh / 2, 1, col(C_LINE));
+  if (dl && u.size) {
+    const float f = std::min(1.0f, (float)u.got / (float)u.size);
+    if (f > 0) gfx::rect(bx, by, std::max(bh, bw * f), bh, col(C_ACCENT), bh / 2);
+    char info[64]; snprintf(info, sizeof info, "%.1f of %.1f MB  (%d%%)", u.got / 1048576.0, u.size / 1048576.0, (int)(f * 100));
+    textMid(info, bx, by + bh + 10, 30, 20, col(C_DIM));
+  }
+  if (u.phase != updater::DOWNLOADED) {
+    glyphText("{B} Cancel", x + 30, y + h - 46, 20, col(C_DIM));
+    addHit(x + 20, y + h - 56, 200, 46, [] { touchPress |= B_B; });
+  }
+}
+// Self-update: answers the updater's results with questions, outside games (a check or download carries on
+// in the background meanwhile). Installing replaces this app's file and restarts it through the homebrew loader.
+static void installUpdate() {
+  saveSettings();
+  updater::stop();
+  romfsExit();  // romfs holds the running file open
+  string err;
+  if (!updater::install(err)) {
+    romfsInit();
+    record("update: install failed: %s", err.c_str());
+    updater::reset(); showMessage("The update could not be installed: " + err + "\n\nYour current version is unchanged.", [] { leaveUpdate(); });
+    return;
+  }
+  record("update: installed %s over %s", updater::status().latestVersion.c_str(), appSelfPath.c_str());
+  if (envHasNextLoad() && R_SUCCEEDED(envSetNextLoad(appSelfPath.c_str(), ("\"" + appSelfPath + "\"").c_str()))) quitApp = true;  // starts again, updated
+  else quitApp = true;  // (no homebrew loader to restart it: the player starts it again)
+}
+static void pollUpdater() {
+  static updater::Phase shown = updater::IDLE;
+  const updater::Status u = updater::status();
+  if (u.phase == shown) return;
+  if (running || (mode != "settings" && mode != "browser" && mode != "updating")) return;  // (asks in the menus, never over a game)
+  shown = u.phase;
+  const string have = updater::friendlyVersion(APP_VERSION), latest = updater::friendlyVersion(u.latestVersion);
+  const string ch = channelName(effectiveUpdateChannel());
+  if (u.phase == updater::FAILED) { record("update: %s", u.message.c_str()); showMessage(u.message, [] { updater::reset(); leaveUpdate(); }); }
+  else if (u.phase == updater::CHECKED) {
+    record("update: %s channel: %s (running %s)", ch.c_str(), u.latestVersion.c_str(), APP_VERSION);
+    const string mb = std::to_string((int)((u.size + 524288) / 1048576)) + " MB";
+    if (u.compare == 0) { leaveUpdate(); showToast("You have the newest " + ch + " version (" + have + ")", 3500); updater::reset(); shown = updater::IDLE; }
+    else if (!u.hasAsset) { showMessage("Version " + latest + " has no download for this app yet. Try again later.", [] { updater::reset(); leaveUpdate(); }); }
+    else if (u.compare > 0)
+      showQuestion("Version " + latest + " is available (you have " + have + ").\n\nDownload it now? It is " + mb + ".",
+                   "Download", "Not now", [] { if (updater::download()) mode = "updating"; else leaveUpdate(); }, [] { updater::reset(); leaveUpdate(); });
+    else
+      showQuestion("The newest " + ch + " version is " + latest + ", older than the version you have (" + have + ").\n\nInstall " + latest + " instead? It is " + mb + ".",
+                   "Install", "Keep mine", [] { if (updater::download()) mode = "updating"; else leaveUpdate(); }, [] { updater::reset(); leaveUpdate(); });
+  } else if (u.phase == updater::DOWNLOADED) {  // installs at once: it starts from Settings, so nothing is left unsaved
+    record("update: %s downloaded", u.latestVersion.c_str());
+    installUpdate();
+  } else if (u.phase == updater::IDLE) shown = updater::IDLE;
 }
 
 int main(int argc, char** argv) {
@@ -3756,6 +3847,8 @@ int main(int argc, char** argv) {
     // file in its place (through the homebrew loader) when it is not the one running. Together they
     // let a new build be uploaded and tested without anyone touching the console.
     if (argc > 0 && argv[0]) appSelfPath = argv[0];
+    updater::configure({"Rodpad/SW2PS2", "sw2ps2.nro", APP_VERSION, appSelfPath.empty() ? string(DATA_DIR) + "/sw2ps2.nro" : appSelfPath, "SW2PS2-updater"});
+    updater::cleanup();  // a previous update's old file
     string t, path = string(DATA_DIR) + "/autotest.json";
     remove((string(DATA_DIR) + "/autotest.finished").c_str());
     if (readText(path, t) && Json::parse(t, autoJson) && autoJson.type == Json::OBJ) {
@@ -4121,6 +4214,7 @@ int main(int argc, char** argv) {
       if (mode == "menu" && running && !pauseInMenu) runFrame(0, 0, true);
       handleUi(uiBits(&pad1, bits) | uiBits(&pad2, bits2) | uiBits(&pad3, bits3) | uiBits(&pad4, bits4));  // every player's controller drives the menus
     }
+    pollUpdater();
     double t = nowMs();
     hits.clear();  // drawing below registers this frame's touch targets
     {  // box art: reload as it arrives; say how it went when the run ends
@@ -4139,13 +4233,15 @@ int main(int argc, char** argv) {
       drawGame(mode != "running");
       if (mode == "menu") drawMenu();
       if (mode == "remap") { if (dimInMenu) gfx::rect(0, 0, gfx::UI_W, gfx::UI_H, gfx::Color{0, 0, 0, 0.6f}); drawRemap(); }
-    } else if (mode == "settings") drawSettings();
+    } else if (updateScreen && (mode == "updating" || mode == "message")) drawBrowser();  // the update's boxes: over the game list
+    else if (mode == "settings") drawSettings();
     else if (mode == "memcards") drawMemoryCards();
     else if (mode == "credits") drawCredits();
     else if (mode == "remap") drawRemap();
     else if (mode == "folders") drawFolderPicker();
     else drawBrowser();
     if (mode == "message") drawMessage();
+    if (mode == "updating") drawUpdating();
     if (mode == "continue") drawContinue();
     if (mode == "stateslots") drawStateSlots();
     if (running && mode == "running" && (rewinding || fastForward)) {
@@ -4240,6 +4336,7 @@ int main(int argc, char** argv) {
   if (sw2ax_exit_trace) sw2ax_exit_trace("main: game unloaded, shutting down");
   cardIconsRelease();
   coverLoaderStop();  // the cover decoding thread ends too
+  updater::stop();  // a check or download in progress: cancelled, its thread ended
   boxart::stop();  // a download in progress: cancelled, its thread ended before the program is (its game is redone next time)
   saveSettings();
   clearStatePreview();

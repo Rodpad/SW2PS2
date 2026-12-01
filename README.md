@@ -49,6 +49,8 @@ folders can be changed in Settings -> App. The app keeps its own files in `/swit
 - **UI size:** Normal (larger rows and text, easier to tap; the default) or Compact, in
   Settings -> App.
 - **Themes:** Dark, Light, Black, Blue, Purple, Red, Green, Orange, Retro and Retro Colour.
+- **Updates from inside the app:** Settings -> App -> Check for updates downloads the newest version from
+  GitHub, installs it and restarts. Updates: Stable (tested versions) or Preview (new features first).
 - **Built-in speed settings** for demanding games, measured on the Switch 2 or taken from the
   community AetherSX2/NetherSX2 lists, so most games start well without tuning.
 
