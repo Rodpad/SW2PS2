@@ -576,12 +576,19 @@ static bool exists(const string& path) { struct stat st; return stat(path.c_str(
 
 static string lower(string s) { for (auto& c : s) c = tolower((unsigned char)c); return s; }
 static bool hasExt(const string& n, const char* ext) { size_t l = strlen(ext); return n.size() > l && lower(n.substr(n.size() - l)) == ext; }
+#include "../native/split_disc.h"
+static std::map<string, string> splitUlTitles;
+static std::map<string, unsigned> splitUlParts;
 // Disc images the core opens (libretro/main.c valid_extensions); a .cue names its .bin, which is not listed itself.
 static bool isRomExt(const string& n) {
   for (const char* e : {".iso", ".chd", ".cso", ".zso", ".cue", ".gz", ".ciso", ".m3u"}) if (hasExt(n, e)) return true;
   return false;
 }
-static string stripNes(const string& n) { size_t d = n.rfind('.'); return isRomExt(n) && d != string::npos ? n.substr(0, d) : n; }
+static string stripNes(const string& n) {
+  auto title = splitUlTitles.find(n); if (title != splitUlTitles.end()) return title->second;
+  const string base = SplitDisc::isoTitle(n);
+  size_t d = base.rfind('.'); return isRomExt(base) && d != string::npos ? base.substr(0, d) : base;
+}
 static string sanitize(const string& name) {
   string s = stripNes(name), out;
   for (char c : s) out += (isalnum((unsigned char)c) || c == '.' || c == '_' || c == ' ' || c == '-') ? c : '_';
@@ -892,16 +899,35 @@ static u64 romAddedTimeCached(const string& path) {
 static void scanGames(const string& dir, int depth, vector<Rom>& found) {
   DIR* d = opendir(dir.c_str());
   if (!d) return;
-  vector<string> subdirs;
+  vector<string> subdirs, files;
   while (struct dirent* e = readdir(d)) {
     string n = e->d_name;
     if (n.empty() || n[0] == '.') continue;
     bool isDir = e->d_type == DT_DIR;
     if (e->d_type == DT_UNKNOWN) { struct stat st; isDir = stat((dir + "/" + n).c_str(), &st) == 0 && S_ISDIR(st.st_mode); }
-    if (isDir) subdirs.push_back(n);
-    else if (isRomExt(n)) found.push_back(Rom{n, dir});  // (its added time: read only when sorting by it)
+    if (isDir && hasExt(n, ".iso") && exists(dir + "/" + n + "/00")) found.push_back(Rom{n, dir});
+    else if (isDir) subdirs.push_back(n);
+    else files.push_back(n);
   }
   closedir(d);
+  const std::set<string> fileSet(files.begin(), files.end());
+  for (const string& n : files) {
+    if (isRomExt(n)) found.push_back(Rom{n, dir});
+    else if (SplitDisc::numberedIsoFirst(n)) {
+      string zero = n; zero.back() = '0';
+      if (n.back() == '0' || !fileSet.count(zero)) found.push_back(Rom{n, dir});
+    }
+  }
+  if (FILE* ul = fopen((dir + "/ul.cfg").c_str(), "rb")) {
+    unsigned char record[64];
+    while (fread(record, 1, sizeof record, ul) == sizeof record) {
+      SplitDisc::UlEntry entry;
+      if (!SplitDisc::parseUlRecord(record, entry) || !fileSet.count(entry.filename)) continue;
+      splitUlTitles[entry.filename] = entry.name; splitUlParts[entry.filename] = entry.parts;
+      found.push_back(Rom{entry.filename, dir});
+    }
+    fclose(ul);
+  }
   if (depth >= 6) return;
   const bool root = dir == "sdmc:" || dir == "sdmc:/";
   std::sort(subdirs.begin(), subdirs.end(), [](const string& a, const string& b) { return naturalLess(a, b); });
@@ -924,7 +950,14 @@ static boxart::System artSystem() {
   boxart::System s;
   s.softname = "SW2PS2";
   s.ssSystemId = 58;  // ScreenScraper's system ID
-  s.serialOf = [](const boxart::Game& g) { return boxart::discSerial(g.path); };  // from the disc's SYSTEM.CNF
+  s.serialOf = [](const boxart::Game& g) {
+    if (g.name.size() > 16 && g.name.compare(0, 3, "ul.") == 0 && g.name[11] == '.') {
+      string id = g.name.substr(12, g.name.size() - 15), serial;
+      for (char c : id) { if (c == '_') serial += '-'; else if (c != '.') serial += (char)toupper((unsigned char)c); }
+      return serial;
+    }
+    return boxart::discSerial(g.path);
+  };  // from the disc's SYSTEM.CNF
   s.dataDir = DATA_DIR;
   s.crcRange = nullptr;
   return s;
@@ -964,7 +997,7 @@ static void toggleFavourite(const string& name) {
 }
 static bool artCheckPending = false;  // after a scan: see whether to offer the box art download (maybeAskArt)
 static void scan() {
-  allRoms.clear();
+  allRoms.clear(); splitUlTitles.clear(); splitUlParts.clear();
   // One entry per game name (the first found wins over a same-named file deeper in the tree).
   for (const string& dir : {romDir}) {
     vector<Rom> found;
@@ -1400,6 +1433,14 @@ static bool relaunchFor(const Rom& rom) {
   return true;
 }
 static void startGame(const Rom& rom, bool biosOnly = false) {
+  if (!biosOnly) {
+    const auto it = splitUlParts.find(rom.name);
+    if (it != splitUlParts.end()) for (unsigned i = 0; i < it->second; ++i) {
+      char suffix[8]; snprintf(suffix, sizeof suffix, "%02u", i);
+      const string part = rom.dir + "/" + rom.name.substr(0, rom.name.size() - 2) + suffix;
+      if (!exists(part)) { showMessage("This split disc is incomplete. Missing part: " + part, [] { mode = "browser"; }); return; }
+    }
+  }
   if (!biosOnly && relaunchFor(rom)) return;
   gameStartedThisProcess = true;
   static string romPath;

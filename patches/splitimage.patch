@@ -1,0 +1,290 @@
+--- a/pcsx2/CDVD/FlatFileReader.cpp
++++ b/pcsx2/CDVD/FlatFileReader.cpp
+@@ -7,53 +7,148 @@
+ #include "common/Console.h"
+ #include "common/FileSystem.h"
+ #include "common/Error.h"
++#include "common/Path.h"
++#include "common/StringUtil.h"
+ 
+ #include <cerrno>
+ #include <cstring>
++#include <cstdlib>
+ 
+ static constexpr size_t CHUNK_SIZE = 128 * 1024;
+ 
++// The parts of a split image: "00", "01", ... "99".
++static std::string SplitPartPath(const std::string& folder, u32 index)
++{
++	return Path::Combine(folder, StringUtil::StdStringFromFormat("%02u", index));
++}
++
+ FlatFileReader::FlatFileReader() = default;
+ 
+ FlatFileReader::~FlatFileReader()
+ {
+-	pxAssert(!m_file);
++	pxAssert(m_parts.empty());
++}
++
++bool FlatFileReader::IsSplitImage(const char* path)
++{
++	return FileSystem::DirectoryExists(path) && FileSystem::FileExists(SplitPartPath(path, 0).c_str());
+ }
+ 
+ bool FlatFileReader::Open2(std::string filename, Error* error)
+ {
+ 	m_filename = std::move(filename);
+-	if (!(m_file = FileSystem::OpenCFile(m_filename.c_str(), "rb", error)))
++	m_file_size = 0;
++
++	std::vector<std::string> paths;
++	std::string prefix;
++	unsigned width = 0, first = 0;
++	if (IsSplitImage(m_filename.c_str()))
++	{
++		prefix = Path::Combine(m_filename, "");
++		if (!prefix.empty() && prefix.back() != '/') prefix += '/';
++		width = 2;
++	}
++	else
++	{
++		const size_t slash = m_filename.find_last_of("/\\");
++		const size_t dot = m_filename.find_last_of('.');
++		const std::string base = m_filename.substr(slash == std::string::npos ? 0 : slash + 1);
++		if (dot != std::string::npos && (slash == std::string::npos || dot > slash) &&
++			(StringUtil::StartsWithNoCase(base, "ul.") || StringUtil::EndsWithNoCase(m_filename.substr(0, dot), ".iso")))
++		{
++			const std::string number = m_filename.substr(dot + 1);
++			if (number.size() >= 1 && number.size() <= 3 && number.find_first_not_of("0123456789") == std::string::npos)
++			{
++				first = static_cast<unsigned>(std::strtoul(number.c_str(), nullptr, 10));
++				if (first <= 1) { prefix = m_filename.substr(0, dot + 1); width = static_cast<unsigned>(number.size()); }
++			}
++		}
++	}
++	if (width)
++	{
++		bool ended = false;
++		for (unsigned i = first; i < 100; ++i)
++		{
++			const std::string part = prefix + StringUtil::StdStringFromFormat("%0*u", static_cast<int>(width), i);
++			if (!FileSystem::FileExists(part.c_str())) { ended = true; continue; }
++			if (ended) { Error::SetStringView(error, "A split image part is missing."); return false; }
++			paths.push_back(part);
++		}
++		if (paths.empty()) { Error::SetStringView(error, "Split image has no parts."); return false; }
++		Console.WriteLn("FlatFileReader: split image with %zu parts: %s", paths.size(), m_filename.c_str());
++	}
++	else paths.push_back(m_filename);
++
++	for (const std::string& path : paths)
++	{
++		std::FILE* fp = FileSystem::OpenCFile(path.c_str(), "rb", error);
++		if (!fp)
++		{
++			CloseParts();
++			return false;
++		}
++
++		const s64 size = FileSystem::FSize64(fp);
++		if (size <= 0)
++		{
++			std::fclose(fp);
++			CloseParts();
++			Error::SetStringView(error, "Failed to determine file size.");
++			return false;
++		}
++
++		m_parts.push_back(Part{fp, m_file_size, static_cast<u64>(size)});
++		m_file_size += static_cast<u64>(size);
++	}
++
++	return true;
++}
++
++// Reads size bytes at offset, across part boundaries for a split image.
++bool FlatFileReader::ReadAt(u64 offset, void* dst, u64 size)
++{
++	u8* out = static_cast<u8*>(dst);
++	for (const Part& part : m_parts)
++	{
++		if (size == 0)
++			break;
++		if (offset >= part.start + part.size)
++			continue;
++
++		const u64 in_part = offset - part.start;
++		const u64 count = std::min<u64>(size, part.size - in_part);
++		if (FileSystem::FSeek64(part.file, static_cast<s64>(in_part), SEEK_SET) != 0 ||
++			std::fread(out, static_cast<size_t>(count), 1, part.file) != 1)
++		{
++			return false;
++		}
++
++		out += count;
++		offset += count;
++		size -= count;
++	}
++
++	return size == 0;
++}
++
++bool FlatFileReader::Precache2(ProgressCallback* progress, Error* error)
++{
++	if (m_parts.empty() || !CheckAvailableMemoryForPrecaching(m_file_size, error))
+ 		return false;
+ 
+-	const s64 filesize = FileSystem::FSize64(m_file);
+-	if (filesize <= 0)
+-	{
+-		Error::SetStringView(error, "Failed to determine file size.");
+-		Close2();
+-		return false;
+-	}
+-
+-	m_file_size = static_cast<u64>(filesize);
+-	return true;
+-}
+-
+-bool FlatFileReader::Precache2(ProgressCallback* progress, Error* error)
+-{
+-	if (!m_file || !CheckAvailableMemoryForPrecaching(m_file_size, error))
+-		return false;
+-
+ 	m_file_cache = std::make_unique_for_overwrite<u8[]>(m_file_size);
+-	if (FileSystem::FSeek64(m_file, 0, SEEK_SET) != 0 ||
+-		FileSystem::ReadFileWithProgress(
+-			m_file, m_file_cache.get(), m_file_size, progress, error) != m_file_size)
+-	{
+-		m_file_cache.reset();
+-		return false;
+-	}
+-
+-	std::fclose(m_file);
+-	m_file = nullptr;
++	for (const Part& part : m_parts)
++	{
++		if (FileSystem::FSeek64(part.file, 0, SEEK_SET) != 0 ||
++			FileSystem::ReadFileWithProgress(
++				part.file, m_file_cache.get() + part.start, part.size, progress, error) != part.size)
++		{
++			m_file_cache.reset();
++			return false;
++		}
++	}
++
++	CloseParts();
+ 	return true;
+ }
+ 
+@@ -80,31 +175,36 @@
+ 		return -1;
+ 
+ 	const u64 file_offset = static_cast<u64>(blockID) * CHUNK_SIZE;
++	if (file_offset >= m_file_size)
++		return -1;
++
++	const u32 read_size = static_cast<u32>(std::min<u64>(m_file_size - file_offset, CHUNK_SIZE));
+ 	if (m_file_cache)
+ 	{
+-		if (file_offset >= m_file_size)
+-			return -1;
+-
+-		const u64 read_size = std::min<u64>(m_file_size - file_offset, CHUNK_SIZE);
+ 		std::memcpy(dst, &m_file_cache[file_offset], read_size);
+ 		return static_cast<int>(read_size);
+ 	}
+ 
+-	if (FileSystem::FSeek64(m_file, file_offset, SEEK_SET) != 0)
+-		return -1;
+-
+-	const u32 read_size = static_cast<u32>(std::min<u64>(m_file_size - file_offset, CHUNK_SIZE));
+-
+-	return (std::fread(dst, read_size, 1, m_file) == 1) ? static_cast<int>(read_size) : 0;
++	if (m_parts.size() == 1)
++	{
++		std::FILE* const f = m_parts.front().file;
++		if (FileSystem::FSeek64(f, file_offset, SEEK_SET) != 0) return -1;
++		return std::fread(dst, read_size, 1, f) == 1 ? static_cast<int>(read_size) : 0;
++	}
++	return ReadAt(file_offset, dst, read_size) ? static_cast<int>(read_size) : 0;
++}
++
++void FlatFileReader::CloseParts()
++{
++	for (const Part& part : m_parts)
++		std::fclose(part.file);
++	m_parts.clear();
+ }
+ 
+ void FlatFileReader::Close2()
+ {
+-	if (!m_file)
+-		return;
+-
+-	std::fclose(m_file);
+-	m_file = nullptr;
++	CloseParts();
++	m_file_cache.reset();
+ 	m_file_size = 0;
+ }
+ 
+--- a/pcsx2/CDVD/FlatFileReader.h
++++ b/pcsx2/CDVD/FlatFileReader.h
+@@ -6,18 +6,35 @@
+ #include "CDVD/ThreadedFileReader.h"
+ 
+ #include <cstdio>
++#include <string>
++#include <vector>
+ 
+ class FlatFileReader final : public ThreadedFileReader
+ {
+ 	DeclareNoncopyableObject(FlatFileReader);
+ 
+-	std::FILE* m_file = nullptr;
++	// A normal image is one part. A split image - a folder named like the image (for example
++	// "game.iso") holding the parts "00", "01", ..., as the Switch stores files over 4 GB on
++	// FAT32 - has one part per file, read back to back as one image.
++	struct Part
++	{
++		std::FILE* file;
++		u64 start;
++		u64 size;
++	};
++	std::vector<Part> m_parts;
+ 	std::unique_ptr<u8[]> m_file_cache;
+ 	u64 m_file_size = 0;
++
++	bool ReadAt(u64 offset, void* dst, u64 size);
++	void CloseParts();
+ 
+ public:
+ 	FlatFileReader();
+ 	~FlatFileReader() override;
++
++	// True if path is a folder holding a split image (at least its first part, "00").
++	static bool IsSplitImage(const char* path);
+ 
+ 	bool Open2(std::string filename, Error* error) override;
+ 
+--- a/pcsx2/VMManager.cpp
++++ b/pcsx2/VMManager.cpp
+@@ -7,6 +7,7 @@
+ #include "BuildVersion.h"
+ #include "CDVD/CDVD.h"
+ #include "CDVD/IsoReader.h"
++#include "CDVD/FlatFileReader.h"
+ #include "Counters.h"
+ #include "DEV9/DEV9.h"
+ #include "DebugTools/DebugInterface.h"
+@@ -1656,7 +1657,7 @@
+ {
+ 	if (!filename.empty())
+ 	{
+-		if (!FileSystem::FileExists(filename.c_str()))
++		if (!FileSystem::FileExists(filename.c_str()) && !FlatFileReader::IsSplitImage(filename.c_str()))
+ 		{
+ 			Error::SetStringFmt(error, TRANSLATE_FS("VMManager", "Requested filename '{}' does not exist."), filename);
+ 			return false;

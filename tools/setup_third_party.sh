@@ -11,6 +11,7 @@ while read -r dir url commit; do
   git -C "third_party/$dir" checkout -q "$commit"
 done < patches/upstreams.txt
 git -C third_party/ouncesx2-eval/src apply ../../../patches/ouncesx2.patch
+git -C third_party/ouncesx2-eval/src apply ../../../patches/splitimage.patch
 # The OunceVK driver release the app links (Makefile OUNCEVK), unpacked from its pacman package.
 OVK=20261117.1; OVK_SHA=061dd6a172255e272c5258578745533db043aff05e8b321d8a86850fd702ffeb  # not 20261118+: they crash on exit to hbmenu (see Makefile)
 if [ ! -d "third_party/ouncevk-$OVK/lib" ]; then

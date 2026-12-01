@@ -29,7 +29,10 @@ folders can be changed in Settings -> App. The app keeps its own files in `/swit
   the list shows each game's proper title.
 - **Game list** with All / Favourites / Recent tabs (L / R). Games are found in the games
   folder and any folders inside it: `.iso`, `.chd`, `.cso`, `.zso`, `.ciso`, `.gz`, `.m3u`, and `.cue` with its
-  `.bin`. The BIOS is found the same way, in its folder or folders inside it.
+  `.bin`. Split ISO images are also supported: a `Game.iso` folder containing `00`, `01`, and so on;
+  numbered files such as `Game.iso.0`, `Game.iso.1` (or `.00` / `.01`, `.001` / `.002`); and
+  Open PS2 Loader / USBExtreme sets indexed by `ul.cfg`. Keep all parts together. Compressed images
+  must be kept as single files. The BIOS is found the same way, in its folder or folders inside it.
 - **Per-game settings:** a setting changed in a game's menu is kept for that game; Settings holds
   the defaults for all games.
 - **Menus wrap round:** in the game list, Settings and the in-game menu, going past the bottom
@@ -37,7 +40,7 @@ folders can be changed in Settings -> App. The app keeps its own files in `/swit
 - **Search and sort:** the game list's header row has [L] All / Favourites / Recent [R], a search
   field (with a clear button) and the sort order (name, last played, date added). Buttons: A play,
   L / R tabs, ZL / ZR page up / down (hold to keep paging), left stick press the next sort order,
-  right stick press the next view, − Favourite, + Search, Y Refresh, X Settings, B Exit (press
+  right stick press the next view, − Favourite, + Settings, X Search, Y Refresh, B Exit (press
   twice). The list and grid wrap round, stopping on the header row and the footer on the way. On a
   single Joy-Con, SL switches tabs and SR pages down.
 - **Touch on every screen:** tap anything (it lights while held and acts when released), drag to
