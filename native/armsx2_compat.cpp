@@ -188,6 +188,10 @@ extern "C" void sw2ax_set_unthrottled(int on)
 	if (!VMManager::HasValidVM()) return;
 	Host::RunOnCPUThread([on]() { VMManager::SetLimiterMode(on ? LimiterModeType::Unlimited : LimiterModeType::Nominal); });
 }
+// The video mode the game set (GS_VideoMode: 7 HDTV 720p, 8 HDTV 1080i, 9 HDTV 1080p); the front end
+// keeps HD modes at the game's own resolution and 16:9.
+#include "pcsx2/GS.h"
+extern "C" int sw2ax_video_mode(void) { return static_cast<int>(gsVideoMode); }
 // sw2_prof_gs: sample the GS thread instead (set per test run by the front end).
 extern "C" { int sw2_prof_gs = 0; }  // 2: the IOP thread
 static unsigned sw2_iop_thread_handle = 0;

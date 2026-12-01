@@ -22,5 +22,10 @@ vec3 mask(vec2 pw) {
 vec3 shade(vec2 f, vec2 pw) {
   vec2 p = vec2(f.x * src.x, f.y * consoleLines());  // y in console lines
   vec3 c = horz(p, -1.0, 3) * scan(p, -1.0) + horz(p, 0.0, 5) * scan(p, 0.0) + horz(p, 1.0, 3) * scan(p, 1.0);
+  float k = scanlines();
+  if (k < 1.0) {  // lines too fine to draw: their average
+    vec2 q = vec2(p.x, p.y - 0.5);
+    c = mix(mix(horz(q, 0.0, 5), horz(q, 1.0, 5), fract(q.y)) * 0.753, c, k);
+  }
   return sqrt(max(c * mask(pw) * BRIGHT, 0.0));
 }

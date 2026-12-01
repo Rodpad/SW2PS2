@@ -24,7 +24,7 @@ endif
 
 APP_TITLE	:=	SW2PS2
 APP_AUTHOR	:=	Rodpad
-APP_VERSION	:=	1.7.0-exp.4
+APP_VERSION	:=	1.7.0-exp.5
 
 TARGET		:=	sw2ps2
 BUILD		:=	build

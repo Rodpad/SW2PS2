@@ -57,12 +57,19 @@ Opened with L + R + L3 + R3 (SL + SR + stick press on a single Joy-Con), in tabs
 - **Game:** resume, save and load state (several slots, with optional auto-load when a game
   starts), save screenshot, cheats, reset, quit.
 - **Emulation**, applied straight away: PS2 CPU speed and cycle skip, GPU readbacks
-  (Accurate / Fast), VU0 timing (Fast / Accurate), Switch 2 CPU clock, internal resolution (1x and up), widescreen patches,
-  and a stats overlay (FPS, full statistics, or with a frame-time graph).
+  (Accurate / Fast), VU0 timing (Fast / Accurate), Switch 2 CPU clock, internal resolution (1x and up),
+  and a stats overlay (FPS, full statistics, or with a frame-time graph). Games that switch to an HD
+  mode (720p or 1080i, such as Gran Turismo 4) show at 16:9. 1x is the game's own picture as the PS2
+  sends it (Gran Turismo 4's 1080i is 576x960, stretched to the screen); 2x resolves all 1080 lines and
+  is sharper; 4x renders at 2x there, as an HD picture at 4x is too big to show.
 - **Picture:** aspect ratio (4:3, 16:9, stretch, 1:1), integer or fit scaling, overscan cropping,
   shaders (sharp bilinear, Scale2x, LCD grid, and CRT shaders: CRT-Geom, CRT-Lottes, zfast CRT,
   CRT-Easymode, CRT-Aperture, CRT-Royale), signal look (RGB, composite, composite with dot
   crawl, S-Video), brightness boost, screen curvature, rounded corners and vignette.
+  Two hacks, off by default, from the game's next start: **Widescreen hack** (the game's 16:9 patch,
+  and a 16:9 picture) and **Progressive Scan hack** (games with a no-interlacing patch draw whole
+  frames instead of alternate lines). Like the other picture settings, they are set for all games
+  in Settings -> Picture, or for one game in the in-game menu ("Settings for: This game").
 - **Controls:** see below.
 
 The menu can pause the game and dim it behind (both optional). Less common options appear with

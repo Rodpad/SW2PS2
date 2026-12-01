@@ -36,6 +36,12 @@ float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
 // each line changes. (Drawn on 892 rows on a 1080-row screen, scanlines beat against the pixels: coarse bands.)
 float upY() { return max(upscale, 1.0); }
 float consoleLines() { return src.y / upY(); }
+// 1 where scanlines can be drawn, 0 where they are too fine: a scanline needs two screen rows (lit and
+// dark). An HD mode has fewer (Gran Turismo 4's 1080i: 960 lines on 1080 rows, 1.125 each), and scanlines
+// drawn there beat against the pixels in bands. There the CRT shaders blend their lines into an even
+// picture of the same average brightness, as fine lines look from a distance; mask and glow stay.
+// SD pictures have 2 rows or more per line (448 lines: 2.4; PAL snapped to 2.0).
+float scanlines() { return smoothstep(1.7, 1.95, size.y / consoleLines()); }
 // The colour of console line `line` at source column i: the middle of its rows (exact at 1x).
 vec3 fetchLine(int i, float line) {
   float y = clamp((floor(line) + 0.5) * upY(), 0.5, src.y - 0.5);
