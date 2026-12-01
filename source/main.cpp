@@ -197,12 +197,14 @@ static bool sw2_audio_panic_refill = true;
 // PS2 options (apply when a game starts).
 #ifdef SW2_VK
 static const vector<string> RENDERERS = {"GPU (Vulkan)", "Software", "GPU (OpenGL)"};  // Vulkan first: the default (a saved "GPU" becomes Vulkan)
-static const vector<string> RESOLUTIONS = {"1x (native)", "2x", "4x"};
+static const vector<string> RESOLUTIONS = {"1x (native)", "2x", "3x", "4x"};
 #else
-static const vector<string> RENDERERS = {"GPU", "Software"}, RESOLUTIONS = {"1x (native)", "2x", "4x"};
+static const vector<string> RENDERERS = {"GPU", "Software"}, RESOLUTIONS = {"1x (native)", "2x", "3x", "4x"};
 #endif
-static const char* RESOLUTION_VALUES[3] = {"1x (Native)", "2x", "4x"};
-static const int RESOLUTION_SCALE[3] = {1, 2, 4};
+// 3x (1.7.0-exp.6): on a 1080-line screen a 448-line game is 1344 lines, shrunk to fit: supersampling for
+// clean edges, cheaper than 4x. Saved indices from before it are moved up once ("res3x").
+static const char* RESOLUTION_VALUES[4] = {"1x (Native)", "2x", "3x", "4x"};
+static const int RESOLUTION_SCALE[4] = {1, 2, 3, 4};
 static const vector<string> EE_SPEEDS = {"100%", "75%", "60%", "50%"};
 static const vector<string> FPU_MODES = {"Fast", "Exact"};
 static const vector<string> BLENDING_LEVELS = {"Minimum", "Basic", "Medium", "High", "Full", "Maximum"};
@@ -339,8 +341,8 @@ static int gpuClock = 0;  // 0 normal, 1 maximum (clock service) -- "GPU clock" 
 static const vector<string> GPU_CLOCKS = {"Normal", "Maximum"};
 static int renderScale = 1;  // the running game's resolution multiplier
 // The game switched the PS2 to an HD video mode (720p, 1080i, 1080p). It shows at 16:9, like an HD
-// signal on a TV, and renders at the player's resolution, except 4x, which renders at 2x: an HD picture
-// at 4x is too big to show (Gran Turismo 4's 1080i is 576x960, so 4x would be 2304x3840). 1x is the
+// signal on a TV, and renders at the player's resolution, except 3x and 4x, which render at 2x: an HD
+// picture above 2x is too big to show (Gran Turismo 4's 1080i is 576x960: 3x would be 1728x2880). 1x is the
 // game's own picture, as the PS2 sends it; 2x resolves all 1080 lines.
 static int hdVideoMode = 0;  // 0, or the core's GS_VideoMode: 7 720p, 8 1080i, 9 1080p
 static bool hdWatchArmed = false;  // set once the started game reports a standard-definition mode
@@ -423,6 +425,13 @@ static vector<string> widescreenGames;  // games shown at 16:9, with the core's 
 // (from its next start) and a 16:9 picture. Progressive Scan: its no-interlacing patch, if it has one
 // (from its next start). widescreenGames: games turned on before the hack became a picture setting.
 static bool widescreenHack = false, progressiveHack = false;
+// Picture -> Anti-aliasing: Off / SMAA (SW2UI's picture pass on the frame at the internal resolution, before
+// our shaders; finds edges by their shape, so edges are smoothed with little blur). Off by default. Applies at
+// once; all games or per game, like the hacks. (The core's FXAA was tried and dropped: SMAA looks better, and
+// the core's FXAA did not reliably reach the frame the front end shows.)
+static const vector<string> AA_MODES = {"Off", "SMAA"};
+static int aaMode = 0;
+static int autoAa = 0;  // tests ("aa": 0 off, 1 SMAA)
 
 enum RomSort { DefaultOrder, NameAsc, NameDesc, PlayedAsc, PlayedDesc, AddedAsc, AddedDesc };
 static const vector<string> ROM_SORT_LABELS = {
@@ -438,7 +447,7 @@ static int selected = 0, top = 0, listView = 0, btnIndex = 0;
 static string focusArea = "list";
 static double exitArmed = 0;
 
-struct GameVals { int aspect, scale, crop, crt, palette, faces[NFACE], faces2p[NFACE], turbo, volume, filter, corner, cornerSoft, vignette, vignetteSize, curve, shader, signal, boost, widescreen, progressive; };
+struct GameVals { int aspect, scale, crop, crt, palette, faces[NFACE], faces2p[NFACE], turbo, volume, filter, corner, cornerSoft, vignette, vignetteSize, curve, shader, signal, boost, widescreen, progressive, aa; };
 struct Running {
   string name, base, stateBase, settingsBase;  // base: <data>/<game> (saves); states and per-game settings in their own folders
   bool battery = false, perGame = false, bios = false;
@@ -629,7 +638,7 @@ static int indexOf(const vector<string>& v, const string& s) { auto it = std::fi
 static string SETTINGS() { return string(DATA_DIR) + "/settings.json"; }
 static GameVals gameValues() {
   GameVals g = {aspectMode, scaleMode, cropMode, crtStyle, paletteMode, {faceMap[0], faceMap[1], faceMap[2], faceMap[3], faceMap[4], faceMap[5]}, {faceMap2[0], faceMap2[1], faceMap2[2], faceMap2[3], faceMap2[4], faceMap2[5]}, turboRate, volumeLevel, audioFilter,
-                cornerRadius, cornerSoftness, vignette, vignetteSize, curvature, shader, signalMode, boost, widescreenHack ? 1 : 0, progressiveHack ? 1 : 0};
+                cornerRadius, cornerSoftness, vignette, vignetteSize, curvature, shader, signalMode, boost, widescreenHack ? 1 : 0, progressiveHack ? 1 : 0, aaMode};
   return g;
 }
 // The running game's Widescreen hack: the picture setting, or on from before it was one.
@@ -641,13 +650,15 @@ static bool startHack(const string& name, const char* key, bool global) {
     if (const Json* b = j.get(key)) if (b->isBool()) return b->b;
   return global;
 }
+static int pick(const Json* x, int n, int d);
+static int effectiveAa() { return autoFixedSettings ? autoAa : aaMode; }
 static int pick(const Json* x, int n, int d) { return x && x->isNum() && x->n >= 0 && x->n < n ? (int)x->n : d; }
 static void setGameValues(const GameVals& g) {
   aspectMode = g.aspect; scaleMode = g.scale; cropMode = g.crop; crtStyle = g.crt; paletteMode = g.palette;
   for (int i = 0; i < NFACE; i++) { faceMap[i] = g.faces[i]; faceMap2[i] = g.faces2p[i]; }
   turboRate = g.turbo; volumeLevel = g.volume; audioFilter = g.filter;
   cornerRadius = g.corner; cornerSoftness = g.cornerSoft; vignette = g.vignette; vignetteSize = g.vignetteSize; curvature = g.curve; shader = g.shader; signalMode = g.signal; boost = g.boost;
-  widescreenHack = g.widescreen != 0; progressiveHack = g.progressive != 0;
+  widescreenHack = g.widescreen != 0; progressiveHack = g.progressive != 0; aaMode = g.aa;
 }
 static void setGameValuesJson(const Json& v) {
   aspectMode = pick(v.get("aspect"), ASPECTS.size(), aspectMode); scaleMode = pick(v.get("scale"), SCALES.size(), scaleMode); cropMode = pick(v.get("crop"), CROPS.size(), cropMode);
@@ -663,6 +674,7 @@ static void setGameValuesJson(const Json& v) {
   boost = pick(v.get("boost"), BOOSTS.size(), boost);
   if (const Json* b = v.get("widescreenHack")) if (b->isBool()) widescreenHack = b->b;
   if (const Json* b = v.get("progressiveHack")) if (b->isBool()) progressiveHack = b->b;
+  if (const Json* b = v.get("smaa")) if (b->isBool()) aaMode = b->b ? 1 : 0;
   const Json* f = v.get("faces");
   if (f && f->isArr() && f->a.size() == NFACE) for (int i = 0; i < NFACE; i++) faceMap[i] = pick(&f->a[i], FACE_CHOICES.size(), FACE_DEFAULT[i]);
   const Json* f2 = v.get("facesP2");
@@ -677,7 +689,7 @@ static Json gameJson(const GameVals& g) {
   Json f2 = Json::array(); for (int i = 0; i < NFACE; i++) f2.a.push_back(Json::number(g.faces2p[i]));
   j.set("facesP2", f2); j.set("turbo", Json::number(g.turbo)); j.set("volume", Json::number(g.volume)); j.set("filter", Json::number(g.filter));
   j.set("corner", Json::number(g.corner)); j.set("cornerSoft", Json::number(g.cornerSoft)); j.set("vignette", Json::number(g.vignette)); j.set("vignetteSize", Json::number(g.vignetteSize)); j.set("curvature", Json::number(g.curve)); j.set("shader", Json::number(g.shader)); j.set("signal", Json::number(g.signal)); j.set("boost", Json::number(g.boost));
-  j.set("widescreenHack", Json::boolean(g.widescreen != 0)); j.set("progressiveHack", Json::boolean(g.progressive != 0));
+  j.set("widescreenHack", Json::boolean(g.widescreen != 0)); j.set("progressiveHack", Json::boolean(g.progressive != 0)); j.set("smaa", Json::boolean(g.aa == 1));
   return j;
 }
 static Json strings(const vector<string>& v) { Json a = Json::array(); for (auto& s : v) a.a.push_back(Json::string(s)); return a; }
@@ -692,7 +704,7 @@ static Json settingsJson(const GameVals& g) {
   j.set("facesP2", f2); j.set("turbo", Json::number(g.turbo)); j.set("palette", Json::number(g.palette));
   j.set("volume", Json::number(g.volume)); j.set("filter", Json::number(g.filter));
   j.set("corner", Json::number(g.corner)); j.set("cornerSoft", Json::number(g.cornerSoft)); j.set("vignette", Json::number(g.vignette)); j.set("vignetteSize", Json::number(g.vignetteSize)); j.set("curvature", Json::number(g.curve)); j.set("shader", Json::number(g.shader)); j.set("signal", Json::number(g.signal)); j.set("boost", Json::number(g.boost));
-  j.set("widescreenHack", Json::boolean(g.widescreen != 0)); j.set("progressiveHack", Json::boolean(g.progressive != 0));
+  j.set("widescreenHack", Json::boolean(g.widescreen != 0)); j.set("progressiveHack", Json::boolean(g.progressive != 0)); j.set("smaa", Json::boolean(g.aa == 1));
   Json sorts = Json::array();
   for (int sort : romSortByView) sorts.a.push_back(Json::number(sort));
   j.set("romSortByView", sorts); j.set("playHistory", strings(playHistory));
@@ -707,7 +719,7 @@ static Json settingsJson(const GameVals& g) {
   { Json vu = Json::object(); for (auto& kv : gameVu0) if (kv.second) vu.set(kv.first, Json::number(kv.second)); j.set("gameVu0", vu); }
   { Json b = Json::object(); for (auto& kv : gameBlending) if (kv.second) b.set(kv.first, Json::number(kv.second)); j.set("gameBlending", b); }
   { Json r = Json::object(), k = Json::object(); for (auto& kv : gameRate) if (kv.second) r.set(kv.first, Json::number(kv.second)); for (auto& kv : gameSkip) if (kv.second) k.set(kv.first, Json::number(kv.second)); j.set("gameRate", r); j.set("gameSkip", k);
-    Json rs = Json::object(); for (auto& kv : gameRes) if (kv.second) rs.set(kv.first, Json::number(kv.second)); j.set("gameRes", rs); j.set("res1x", Json::boolean(true)); j.set("debugLog", Json::boolean(debugLog)); j.set("touch", Json::boolean(touchControls)); j.set("menuButton", Json::number(menuButtonMode)); j.set("detailsPanel", Json::boolean(detailsPanel)); j.set("gridView", Json::boolean(gridView)); j.set("artAsked", Json::boolean(artAsked)); j.set("gameTitles", Json::boolean(gameTitles)); j.set("theme", Json::number(themeIndex)); j.set("themeName", Json::string(THEMES[themeIndex].name));
+    Json rs = Json::object(); for (auto& kv : gameRes) if (kv.second) rs.set(kv.first, Json::number(kv.second)); j.set("gameRes", rs); j.set("res1x", Json::boolean(true)); j.set("res3x", Json::boolean(true)); j.set("debugLog", Json::boolean(debugLog)); j.set("touch", Json::boolean(touchControls)); j.set("menuButton", Json::number(menuButtonMode)); j.set("detailsPanel", Json::boolean(detailsPanel)); j.set("gridView", Json::boolean(gridView)); j.set("artAsked", Json::boolean(artAsked)); j.set("gameTitles", Json::boolean(gameTitles)); j.set("theme", Json::number(themeIndex)); j.set("themeName", Json::string(THEMES[themeIndex].name));
     for (int pl = 0; pl < 4; pl++) { Json m = Json::array(); for (int i = 0; i < 16; i++) m.a.push_back(Json::number(padMap[pl][i])); j.set("padMap" + std::to_string(pl + 1), m); }
     j.set("multitap", Json::boolean(multitapDefault));
     { Json g = Json::object(); for (auto& kv : gameMultitap) g.set(kv.first, Json::boolean(kv.second)); j.set("gameMultitap", g); }
@@ -727,7 +739,7 @@ static void applySettingsJson(const Json& v) {
   Json gv = Json::object();
   if (const Json* f = v.get("faces2")) gv.set("faces", *f);
   if (const Json* f = v.get("facesP2")) gv.set("facesP2", *f);
-  for (const char* k : {"turbo", "palette", "volume", "filter", "aspect", "scale", "crop", "corner", "cornerSoft", "vignette", "vignetteSize", "curvature", "shader", "signal", "boost", "widescreenHack", "progressiveHack"}) if (const Json* x = v.get(k)) gv.set(k, *x);
+  for (const char* k : {"turbo", "palette", "volume", "filter", "aspect", "scale", "crop", "corner", "cornerSoft", "vignette", "vignetteSize", "curvature", "shader", "signal", "boost", "widescreenHack", "progressiveHack", "smaa"}) if (const Json* x = v.get(k)) gv.set(k, *x);
   setGameValuesJson(gv);
   if (const Json* r = v.get("recent")) if (r->isArr()) { recentGames.clear(); for (auto& x : r->a) if (x.isStr() && (int)recentGames.size() < RECENT_MAX) recentGames.push_back(x.s); }
   romSortByView = DEFAULT_ROM_SORT_BY_VIEW;
@@ -768,6 +780,10 @@ static void applySettingsJson(const Json& v) {
   if (const Json* r = v.get("gameVu0")) if (r->type == Json::OBJ) { gameVu0.clear(); for (auto& kv : r->o) if (kv.second.isNum()) gameVu0[kv.first] = pick(&kv.second, 3, 0); }
   if (const Json* r = v.get("gameBlending")) if (r->type == Json::OBJ) { gameBlending.clear(); for (auto& kv : r->o) if (kv.second.isNum()) gameBlending[kv.first] = pick(&kv.second, BLENDING_LEVELS.size() + 1, 0); }
   if (const Json* r = v.get("gameRes")) if (r->type == Json::OBJ) { gameRes.clear(); for (auto& kv : r->o) if (kv.second.isNum()) gameRes[kv.first] = pick(&kv.second, RESOLUTIONS.size() + 1, 0); }
+  if (!v.get("res3x")) {  // saved before 3x: 4x was index 2 (gameRes 3)
+    if (const Json* r = v.get("ps2Resolution")) if (r->isNum() && r->n == 2) ps2Resolution = 3;
+    for (auto& kv : gameRes) if (kv.second == 3) kv.second = 4;
+  }
   if (!v.get("zfastDefault") && shader == 2) shader = 6;  // zfast CRT became the default shader (2026-11-19); once, for settings saved on the old default
   if (const Json* d = v.get("debugLog")) if (d->isBool()) debugLog = d->b;
   if (const Json* d = v.get("touch")) if (d->isBool()) touchControls = d->b;
@@ -1101,7 +1117,7 @@ static int wantedRenderScale() {
   const int scale = RESOLUTION_SCALE[autoFixedSettings ? ps2Resolution : effectiveRes(running->name)];
   return hdVideoMode ? std::min(scale, HD_MAX_SCALE) : scale;
 }
-static const char* resolutionValueFor(int scale) { return scale >= 4 ? "4x" : scale >= 2 ? "2x" : "1x (Native)"; }
+static const char* resolutionValueFor(int scale) { return scale >= 4 ? "4x" : scale == 3 ? "3x" : scale == 2 ? "2x" : "1x (Native)"; }
 static void applyCrt();
 // Follows the game into and out of HD video modes (checked each frame: one load).
 static void checkHdVideoMode() {
@@ -1112,7 +1128,7 @@ static void checkHdVideoMode() {
   if (hd == hdVideoMode) return;
   hdVideoMode = hd;
   const int want = wantedRenderScale();
-  record("video mode: %s%s", hd ? hdModeName(hd) : "standard definition", runningHw && want != renderScale ? (hd ? ", 4x renders at 2x (too big to show at 4x)" : ", resolution back to 4x") : "");
+  record("video mode: %s%s", hd ? hdModeName(hd) : "standard definition", runningHw && want != renderScale ? (hd ? ", renders at 2x (too big to show above it)" : ", resolution back to the setting") : "");
   if (want != renderScale) { renderScale = want; ps2core_option("pcsx2_upscale_multiplier", resolutionValueFor(want)); }
   fitPicture(); crtKey.clear(); applyCrt();
 }
@@ -1147,6 +1163,12 @@ static void applyCrt() {
   if (!picture) return;
   gfx::pictureSetShader(picture, shader);
   gfx::pictureSetBoost(picture, BOOST_K[boost]);
+  {
+    const int aa = running && !running->bios && effectiveAa() == 1 ? 1 : 0;
+    static int loggedAa = -1;
+    if (aa != loggedAa) { loggedAa = aa; record("Anti-aliasing: %s%s", AA_MODES[aa].c_str(), aa && !gfx::smaaAvailable() ? " (unavailable: SMAA shaders not loaded)" : ""); }
+    gfx::pictureSetAa(picture, aa);
+  }
   {
     float dec[4] = {0.0f, 1.0f, 0.0f, 1.0f};  // NTSC decode: no hue shift, normal saturation
     gfx::pictureSetSignal(picture, signalMode, dec, 1.0f);
@@ -1898,7 +1920,7 @@ static void applyResolutionLive() {
   if (!running || !runningHw) { showToast("This game runs on the software renderer: resolution stays native", 3000); return; }
   const int r = effectiveRes(running->name);
   const int want = wantedRenderScale();
-  if (want != RESOLUTION_SCALE[r]) showToast(string("The game is in its ") + hdModeName(hdVideoMode) + " mode: " + RESOLUTIONS[r] + " renders at " + std::to_string(want) + "x, as 4x is too big to show", 4000);
+  if (want != RESOLUTION_SCALE[r]) showToast(string("The game is in its ") + hdModeName(hdVideoMode) + " mode: " + RESOLUTIONS[r] + " renders at " + std::to_string(want) + "x, as " + RESOLUTIONS[r] + " is too big to show", 4000);
   if (want == renderScale) return;
   renderScale = want;
   ps2core_option("pcsx2_upscale_multiplier", resolutionValueFor(want));
@@ -1969,6 +1991,8 @@ static vector<MenuItem> menuItemsFor(int cat, bool adv) {
       act(running->bios ? "Exit BIOS" : "Quit game", [] { quitGame(); }),
       opt("Run-ahead", [] { return RUN_AHEADS; }, [] { return runAhead; }, [](int v) { runAhead = v; }, saveSettings),
       opt("Stats", [] { return STATS_LEVELS; }, [] { return statsLevel; }, [](int v) { statsLevel = v; }, [] { resetGraph(); saveSettings(); }),
+      opt("Anti-aliasing", [] { return AA_MODES; }, [] { return aaMode; }, [](int v) { aaMode = v; },
+          [] { pictureChanged(); showToast("Anti-aliasing " + AA_MODES[aaMode] + (running->perGame ? " for this game" : " for all games"), 2500); }),
       // Picture settings like the others ("Settings for": all games or this one); the patches apply from the next start.
       opt("Widescreen hack", [] { return OFF_ON; }, [] { return widescreenOn() ? 1 : 0; },
           [](int v) { widescreenGames.erase(std::remove(widescreenGames.begin(), widescreenGames.end(), running->name), widescreenGames.end()); widescreenHack = v != 0; },
@@ -2043,7 +2067,7 @@ static vector<MenuItem> menuItemsFor(int cat, bool adv) {
   {
     vector<MenuItem> kept;
     static const vector<string> EMU = {"PS2 CPU speed", "PS2 CPU cycle skip", "GPU readbacks", "Blending accuracy", "Switch 2 CPU clock", "Stats"};
-    static const vector<string> PIC = {"Resolution", "Aspect", "Scale", "Overscan", "Settings for", "Widescreen hack", "Progressive Scan hack"};
+    static const vector<string> PIC = {"Resolution", "Aspect", "Scale", "Overscan", "Settings for", "Anti-aliasing", "Widescreen hack", "Progressive Scan hack"};
     static const vector<string> EFFECTS = {"Signal", "Shader", "Brightness boost", "Curvature", "Corner radius", "Corner softness", "Vignette", "Vignette size"};
     static const vector<string> CTL = {"Pair controllers", "Player 1 buttons", "Player 2 buttons", "Multitap (players 3-4)", "Player 3 buttons", "Player 4 buttons", "Reset buttons to standard"};
     auto catOf = [](const string& l) { return contains(EMU, l) ? 1 : contains(PIC, l) ? 2 : contains(EFFECTS, l) ? 3 : contains(CTL, l) ? 4 : 0; };
@@ -2176,6 +2200,7 @@ static vector<SettingItem> settingsItems() {
       {"Start PS2 BIOS", [] { return vector<string>{"Press {A}"}; }, [] { return 0; }, [](int) { if (settingsByA) startGame(Rom{"PS2 BIOS", ""}, true); }},
       {"Memory cards", [] { return vector<string>{"Press {A}"}; }, [] { return 0; }, [](int) { if (settingsByA) openMemoryCards(); }},
       {"Resolution", [] { return RESOLUTIONS; }, [] { return ps2Resolution; }, [](int v) { ps2Resolution = v; }},
+      {"Anti-aliasing", [] { return AA_MODES; }, [] { return aaMode; }, [](int v) { aaMode = v; }},
       {"Widescreen hack", [] { return OFF_ON; }, [] { return widescreenHack ? 1 : 0; }, [](int v) { widescreenHack = v != 0; }},
       {"Progressive Scan hack", [] { return OFF_ON; }, [] { return progressiveHack ? 1 : 0; }, [](int v) { progressiveHack = v != 0; }},
       {"Emulated CPU speed (next start)", [] { return EE_SPEEDS; }, [] { return ps2EeSpeed; }, [](int v) { ps2EeSpeed = v; }},
@@ -2231,7 +2256,7 @@ static const vector<string> SETTINGS_CATS = {"Emulation", "Picture", "Effects", 
 static int settingsCat = 0;  // settingsIndex -1: the cursor is on the category tabs
 static int settingsCatOf(const string& label) {
   static const vector<string> EMU = {"Emulated CPU speed (next start)", "Emulated CPU cycle skip (next start)", "Switch 2 CPU clock (next start)", "Auto-load save state", "Audio buffer", "Frame delay (60 Hz)"};
-  static const vector<string> PIC = {"Resolution", "Aspect", "Scale", "Overscan", "Display", "Widescreen hack", "Progressive Scan hack"};
+  static const vector<string> PIC = {"Resolution", "Aspect", "Scale", "Overscan", "Display", "Anti-aliasing", "Widescreen hack", "Progressive Scan hack"};
   static const vector<string> EFFECTS = {"Signal", "Shader", "Brightness boost", "Curvature", "Corner radius", "Corner softness", "Vignette", "Vignette size"};
   static const vector<string> CTL = {"Vibration", "Pair controllers", "Player 1 buttons", "Player 2 buttons", "Multitap (players 3-4)", "Player 3 buttons", "Player 4 buttons", "Reset button mapping"};
   static const vector<string> LIBRARY = {"ROM folder", "Game list view", "Game details panel", "Game names", "Download missing box art and descriptions", "Download all box art and descriptions"};
@@ -3151,6 +3176,7 @@ static bool autoStartRun() {
   if (&sw2_iop_lag) { const Json* il = j->get("ioplag"); sw2_iop_lag = il && il->isNum() ? (int)il->n : 98304; }
   { const Json* vi = j->get("vu0Instant"); autoVu0Instant = vi && vi->isNum() ? std::max(0, (int)vi->n) : -1; }
   { const Json* pr = j->get("progressive"); autoProgressive = pr && pr->isBool() && pr->b; }
+  autoAa = pick(j->get("aa"), AA_MODES.size(), 0);
   if (&sw2_mcd_ram_copy) { const Json* mc = j->get("mcdRamCopy"); sw2_mcd_ram_copy = !(mc && mc->isBool() && !mc->b); }
   { const Json* un = j->get("unthrottled"); autoUnthrottled = un && un->isBool() && un->b; }
   if (&sw2_iop_rules_off) { const Json* ro = j->get("iopRulesOff"); sw2_iop_rules_off = ro && ro->isNum() ? (int)ro->n : 0; }
