@@ -2,9 +2,11 @@
 // scanlines, a strong aperture-grille mask and halation glow.
 const float SCAN_LOW = 0.5, SCAN_HIGH = 0.85, MASK = 0.55, GLOW = 0.15, BRIGHT = 1.45;
 vec3 shade(vec2 f, vec2 pw) {
-  vec2 scale = size / src, texel = f * src, base = floor(texel), s = fract(texel);
+  // y in console lines (sharp pixels and scanlines per line); x and the glow in picture texels
+  vec2 grid = vec2(src.x, consoleLines()), scale = size / grid, texel = f * src, gp = f * grid, base = floor(gp), s = fract(gp);
   vec2 range = max(vec2(0.0), 0.5 - 0.5 / scale), d = s - 0.5;
-  vec3 c = lin(base + (d - clamp(d, -range, range)) * scale + 0.5);
+  vec2 at = base + (d - clamp(d, -range, range)) * scale + 0.5;
+  vec3 c = lin(vec2(at.x, at.y * upY()));
   c *= c;
   float l = luma(c), dy = abs(s.y - 0.5) * 2.0;
   float scanW = mix(SCAN_LOW, SCAN_HIGH, sqrt(l));

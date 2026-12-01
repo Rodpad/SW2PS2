@@ -4,12 +4,11 @@ const float SHARPNESS = 0.5, BEAM_MIN = 0.86, BEAM_MAX = 1.0, SCAN_STRENGTH = 1.
 vec3 sharpRow(float y, float x) {
   float fx = x - 0.5, i = floor(fx), t = fx - i;
   t = clamp((t - 0.5) * (1.0 + SHARPNESS * 4.0) + 0.5, 0.0, 1.0);
-  int iy = int(y);
-  vec3 a = fetch(ivec2(int(i), iy)), b = fetch(ivec2(int(i) + 1, iy));
+  vec3 a = fetchLine(int(i), y), b = fetchLine(int(i) + 1, y);
   return mix(a, b, t);
 }
 vec3 shade(vec2 f, vec2 pw) {
-  vec2 p = f * src; float y = p.y - 0.5, iy = floor(y), dy = y - iy;
+  vec2 p = f * src; float y = f.y * consoleLines() - 0.5, iy = floor(y), dy = y - iy;
   vec3 c0 = sharpRow(iy, p.x), c1 = sharpRow(iy + 1.0, p.x);
   c0 *= c0; c1 *= c1;  // to linear
   vec3 w0 = mix(vec3(BEAM_MIN), vec3(BEAM_MAX), c0), w1 = mix(vec3(BEAM_MIN), vec3(BEAM_MAX), c1);

@@ -256,15 +256,17 @@ index b390dffb10..ac9f593c90 100644
  		bool CheckForWork();
  		/// Wait for work to be added to the queue
 diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
-index 24210fb067..4e88a768af 100644
+index 24210fb067..d23a07267f 100644
 --- a/pcsx2-libretro/Main.cpp
 +++ b/pcsx2-libretro/Main.cpp
-@@ -80,6 +80,12 @@
+@@ -80,6 +80,14 @@
  #include "pcsx2/GameList.h"
  #include "pcsx2/Host.h"
  #include "pcsx2/IopThread/OwnerAsserts.h"
 +#include "pcsx2/IopThread/IopThreadMode.h"
++#include "pcsx2/IopThread/IopThreadVm.h"
 +#ifdef __SWITCH__
++extern int sw2_iop_idle_spin_us;
 +extern int sw2_iop_thread, sw2_gs_back, sw2_iop_lag, sw2_audio_stretch, sw2_vuaot;
 +extern char sw2_bios_dir[512];  // SW2PS2 front end (native/armsx2_compat.cpp)
 +extern int sw2_osd_stats;  // SW2PS2: the core's own performance overlay (Vulkan display: the front end draws nothing over it)
@@ -272,7 +274,7 @@ index 24210fb067..4e88a768af 100644
  #include "pcsx2/INISettingsInterface.h"
  #include "pcsx2/ImGui/FullscreenUI.h"
  #include "pcsx2/ImGui/ImGuiFullscreen.h"
-@@ -242,6 +248,33 @@ bool LibretroCore::InitializeConfig()
+@@ -242,6 +250,35 @@ bool LibretroCore::InitializeConfig()
  		// Audio goes out through retro_run pulling the stream ring; the Null
  		// backend keeps SPU2 mixing into the ring with no device thread.
  		s_base_settings->SetStringValue("SPU2/Output", "Backend", "Null");
@@ -292,6 +294,8 @@ index 24210fb067..4e88a768af 100644
 +		// The lag bound upstream ARMSX2 settled on (one frame, with its lag rules tightening it while the EE waits on
 +		// the IOP), replacing the 24576 a settings file made by OunceSX2's older IOP thread holds.
 +		s_base_settings->SetIntValue("EmuCore/Speedhacks", "iopThreadLag", ::sw2_iop_lag > 0 ? ::sw2_iop_lag : IopThread::kDefaultSettingLag);
++		// How long the idle IOP thread watches for work before it sleeps (tests: sw2_iop_idle_spin_us; 0 = default).
++		IopThread::SetThreadedIdleSpinNs(::sw2_iop_idle_spin_us > 0 ? (u32)::sw2_iop_idle_spin_us * 1000u : IopThread::kDefaultIdleSpinNs);
 +		// The GS split across two threads (front and back), when the front end asks (sw2_gs_back).
 +		s_base_settings->SetIntValue("EmuCore/GS", "GSBackThreadMode", ::sw2_gs_back != 0 ? 1 : 0);
 +		// With the Vulkan display the front end draws nothing over the game, so its stats come from
@@ -306,7 +310,7 @@ index 24210fb067..4e88a768af 100644
  	}
  
  	Error save_error;
-@@ -392,8 +425,14 @@ void Host::SetPadVibration(u32 pad_index, float large_or_single_motor_intensity,
+@@ -392,8 +429,14 @@ void Host::SetPadVibration(u32 pad_index, float large_or_single_motor_intensity,
  
  	// STRONG is the large (low-frequency) motor, WEAK the small one - the same
  	// order this function takes them in.
@@ -323,7 +327,7 @@ index 24210fb067..4e88a768af 100644
  }
  
  std::optional<WindowInfo> Host::AcquireRenderWindow(bool recreate_window)
-@@ -762,7 +801,9 @@ void LibretroCore::CPUThreadMain(VMBootParameters initial_params)
+@@ -762,7 +805,9 @@ void LibretroCore::CPUThreadMain(VMBootParameters initial_params)
  		}
  	}
  
@@ -334,7 +338,7 @@ index 24210fb067..4e88a768af 100644
  		VMManager::Shutdown(false);
  	if (MTGS::IsOpen())
  	{
-@@ -1180,6 +1221,22 @@ static void ApplyCoreOptions(bool startup)
+@@ -1180,6 +1225,22 @@ static void ApplyCoreOptions(bool startup)
  		if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
  			s_base_settings->SetBoolValue("EmuCore", "EnableFastBoot", !std::strcmp(var.value, "enabled"));
  
@@ -357,7 +361,7 @@ index 24210fb067..4e88a768af 100644
  		var = {"armsx2_widescreen_patches", nullptr};
  		if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
  			s_base_settings->SetBoolValue("EmuCore", "EnableWideScreenPatches", !std::strcmp(var.value, "enabled"));
-@@ -1330,7 +1387,8 @@ static void ApplyCoreOptions(bool startup)
+@@ -1330,7 +1391,8 @@ static void ApplyCoreOptions(bool startup)
  				{"Accurate", GSHardwareDownloadMode::Enabled},
  				{"Disable Readbacks", GSHardwareDownloadMode::NoReadbacks},
  				{"Unsynchronized", GSHardwareDownloadMode::Unsynchronized},
@@ -367,7 +371,7 @@ index 24210fb067..4e88a768af 100644
  			for (const auto& [name, value] : kModes)
  			{
  				if (!std::strcmp(var.value, name))
-@@ -1880,6 +1938,9 @@ RETRO_API bool retro_load_game(const struct retro_game_info* game)
+@@ -1880,6 +1942,9 @@ RETRO_API bool retro_load_game(const struct retro_game_info* game)
  
  	LibretroCore::s_hw_render_gl = false;
  	LibretroCore::s_hw_render_vulkan = false;
@@ -377,7 +381,7 @@ index 24210fb067..4e88a768af 100644
  
  #ifdef ENABLE_OPENGL
  	const auto request_gl = [&]() -> bool {
-@@ -2101,13 +2162,18 @@ RETRO_API void retro_unload_game(void)
+@@ -2101,13 +2166,18 @@ RETRO_API void retro_unload_game(void)
  #ifdef ENABLE_OPENGL
  	GLLibretro::AbortPacing(); // same, for the GL handoff
  #endif
@@ -396,7 +400,7 @@ index 24210fb067..4e88a768af 100644
  	s_base_settings.reset();
  	s_secrets_settings.reset();
  	LibretroCore::s_content_path.clear();
-@@ -2119,9 +2185,11 @@ RETRO_API void retro_unload_game(void)
+@@ -2119,9 +2189,11 @@ RETRO_API void retro_unload_game(void)
  	VKLibretro::Active = false;
  #endif
  #ifdef ENABLE_OPENGL
@@ -408,7 +412,7 @@ index 24210fb067..4e88a768af 100644
  	LibretroCore::s_context_ready.store(false, std::memory_order_release);
  	LibretroCore::s_cpu_thread_initialized.store(false, std::memory_order_release);
  }
-@@ -2134,11 +2202,31 @@ RETRO_API void retro_run(void)
+@@ -2134,11 +2206,31 @@ RETRO_API void retro_run(void)
  	if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &options_updated) && options_updated)
  		ApplyCoreOptions(false);
  
@@ -442,7 +446,7 @@ index 24210fb067..4e88a768af 100644
  		{
  			static constexpr struct
  			{
-@@ -2163,17 +2251,17 @@ RETRO_API void retro_run(void)
+@@ -2163,17 +2255,17 @@ RETRO_API void retro_run(void)
  				{RETRO_DEVICE_ID_JOYPAD_R3, PadDualshock2::Inputs::PAD_R3},
  			};
  			for (const auto& m : bmap)
@@ -3710,7 +3714,7 @@ index 6e12dfeff5..418bb711a6 100644
  	/// least this far below it. The SD865 (1024 against 871) and the T820 (1024 against 869) qualify; a Dimensity
  	/// 8300 (an X-class core a few percent over three more of its kind) and a part whose top cores are equal do not.
 diff --git a/pcsx2/IopThread/IopThread.cpp b/pcsx2/IopThread/IopThread.cpp
-index 78834b23b5..edc12ef080 100644
+index 78834b23b5..99edc8762b 100644
 --- a/pcsx2/IopThread/IopThread.cpp
 +++ b/pcsx2/IopThread/IopThread.cpp
 @@ -1,7 +1,7 @@
@@ -3722,16 +3726,22 @@ index 78834b23b5..edc12ef080 100644
  
  #include "IopThread/IopThread.h"
  
-@@ -19,6 +19,8 @@
+@@ -19,6 +19,14 @@
  #include <unistd.h>
  #endif
  
 +extern "C" { int sw2_iop_ee_nofence = 1; }  // SW2PS2: see Start() (front end test key "iopNoFence")
 +
++#ifdef __SWITCH__
++extern "C" void sw2_note_iop_thread(void);
++static inline u64 armGetSystemTick() { u64 v; __asm__ __volatile__("mrs %0, cntpct_el0" : "=r"(v)); return v; }
++std::atomic<u64> g_sw2_slice_hist[5], g_sw2_slice_us[5], g_sw2_slice_long_cycles;
++extern "C" { volatile u64 sw2_iop_slice_start = 0; int sw2_iop_slice_diag = 0; } // profiler: tick the current IOP slice began (0 between slices)
++#endif
  namespace IopThread
  {
  	namespace
-@@ -66,7 +68,11 @@ namespace IopThread
+@@ -66,7 +74,11 @@ namespace IopThread
  		// clears the monitor, which is the event WFE waits for. Elsewhere it is the spin hint.
  		__fi void WaitForLineChange(const std::atomic<u64>& word, u64 expected)
  		{
@@ -3744,7 +3754,7 @@ index 78834b23b5..edc12ef080 100644
  			u64 seen;
  			__asm__ __volatile__(
  				"sevl\n"
-@@ -95,8 +101,6 @@ namespace IopThread
+@@ -95,8 +107,6 @@ namespace IopThread
  		Stop();
  	}
  
@@ -3753,7 +3763,7 @@ index 78834b23b5..edc12ef080 100644
  	bool Thread::Start(Params params)
  	{
  		if (m_running)
-@@ -109,6 +113,7 @@ namespace IopThread
+@@ -109,6 +119,7 @@ namespace IopThread
  		m_mode = m_params.mode;
  		m_lag = m_params.lag;
  		m_min_slice = std::max<s32>(m_params.min_slice, 0);
@@ -3761,7 +3771,7 @@ index 78834b23b5..edc12ef080 100644
  		m_idle_spin_ns = m_params.idle_spin_ns;
  #if defined(__linux__)
  		m_use_membarrier = (m_params.sleep_barrier == SleepBarrier::Auto) && RegisterMembarrier();
-@@ -116,10 +121,30 @@ namespace IopThread
+@@ -116,10 +127,30 @@ namespace IopThread
  		m_use_membarrier = false;
  #endif
  		m_ee_fence = !m_use_membarrier;
@@ -3792,7 +3802,7 @@ index 78834b23b5..edc12ef080 100644
  		m_i2e.Reset();
  		m_e2i_kicks.TakeAll();
  		m_call.fn = nullptr;
-@@ -152,7 +177,8 @@ namespace IopThread
+@@ -152,7 +183,8 @@ namespace IopThread
  				 &m_e2i_full_spins, &m_e2i_full_iterations, &m_e2i_full_failfast, &m_i2e_drained, &m_calls_served, &m_wakes_sent,
  				 &m_wakes_dropped, &m_stop_checks, &m_handoffs, &m_slices, &m_items_applied, &m_parks, &m_holds_entered,
  				 &m_calls_posted, &m_calls_cancelled, &m_i2e_full_waits, &m_kicks_applied, &m_lag_spins_idle, &m_lag_idle_stall_ns,
@@ -3802,7 +3812,7 @@ index 78834b23b5..edc12ef080 100644
  			c->Reset();
  
  		// A hold that is live when the thread starts keeps it stopped: the IOP comes up held at the
-@@ -207,13 +233,13 @@ namespace IopThread
+@@ -207,14 +239,17 @@ namespace IopThread
  		m_running = false;
  		m_iop_tid = std::thread::id();
  		m_mode = IopThreadMode::Off;
@@ -3817,9 +3827,13 @@ index 78834b23b5..edc12ef080 100644
 -		// Design 3.10, modelled on MTVU.cpp and MTGS.cpp.
 +		// Per-thread setup, as in MTVU.cpp and MTGS.cpp.
  		Threading::SetNameOfCurrentThread(m_params.name);
++#ifdef __SWITCH__
++		::sw2_note_iop_thread(); // SW2PS2: for the profiler (sw2_prof_gs == 2)
++#endif
  		PerformanceMetrics::AdpfRegisterCallingThread();
  		PageFaultHandler::InstallSecondaryThread();
-@@ -232,12 +258,11 @@ namespace IopThread
+ 		FPControlRegister::SetCurrent(m_params.fpcr);
+@@ -232,12 +267,11 @@ namespace IopThread
  		m_host.RunPending();
  	}
  
@@ -3837,7 +3851,7 @@ index 78834b23b5..edc12ef080 100644
  	template <class Ready>
  	void Thread::ParkUntil(Ready&& ready)
  	{
-@@ -264,10 +289,10 @@ namespace IopThread
+@@ -264,10 +298,10 @@ namespace IopThread
  		return true;
  	}
  
@@ -3852,7 +3866,7 @@ index 78834b23b5..edc12ef080 100644
  	void Thread::IdleWait()
  	{
  		m_idle_waits.Add();
-@@ -282,18 +307,21 @@ namespace IopThread
+@@ -282,18 +316,21 @@ namespace IopThread
  			if (NowNs() >= deadline)
  			{
  				m_sleep.sleeping.store(true, std::memory_order_seq_cst);
@@ -3876,7 +3890,7 @@ index 78834b23b5..edc12ef080 100644
  				m_sleep.sleeping.store(false, std::memory_order_relaxed);
  			}
  			WaitForLineChange(m_ee.wm, wm);
-@@ -311,7 +339,7 @@ namespace IopThread
+@@ -311,7 +348,7 @@ namespace IopThread
  		bool run = false;
  		if (budget > 0)
  		{
@@ -3885,7 +3899,7 @@ index 78834b23b5..edc12ef080 100644
  			run = budget >= m_min_slice || next <= wm || m_ee.spinning.load(std::memory_order_relaxed);
  		}
  		if (!run && m_params.has_event && m_params.has_event())
-@@ -336,7 +364,7 @@ namespace IopThread
+@@ -336,7 +373,7 @@ namespace IopThread
  	void Thread::ApplyDueItems()
  	{
  		E2IItem item;
@@ -3894,7 +3908,7 @@ index 78834b23b5..edc12ef080 100644
  		{
  			if (m_params.apply_item)
  				m_params.apply_item(item);
-@@ -356,9 +384,8 @@ namespace IopThread
+@@ -356,22 +393,54 @@ namespace IopThread
  			m_params.apply_kicks(bits);
  	}
  
@@ -3905,8 +3919,31 @@ index 78834b23b5..edc12ef080 100644
 +	// EE's lag check (and a hold) trust that an iop_pos it reads has had its items applied.
  	void Thread::RunOneSlice(u64 target)
  	{
++#ifdef __SWITCH__
++		// SW2PS2 diagnostics (tests only: "iopSliceDiag", or the long-slice profiler): slice wall times.
++		const bool sw2_diag = sw2_iop_slice_diag != 0;
++		const u64 sw2_t0 = sw2_diag ? armGetSystemTick() : 0;
++		const u64 sw2_from = m_iop_pos;
++		if (sw2_diag)
++			sw2_iop_slice_start = sw2_t0;
++#endif
  		u64 reached = m_params.run_slice(m_iop_pos, target);
-@@ -367,11 +394,22 @@ namespace IopThread
++#ifdef __SWITCH__
++		if (sw2_diag) [[unlikely]]
++		{
++			// Histogram of slice wall times (ticks are 19.2 MHz: 52 ns each).
++			sw2_iop_slice_start = 0;
++			const u64 dt = armGetSystemTick() - sw2_t0;
++			const u64 us = dt * 52 / 1000;
++			const int b = us < 5 ? 0 : us < 20 ? 1 : us < 50 ? 2 : us < 200 ? 3 : 4;
++			g_sw2_slice_hist[b].fetch_add(1, std::memory_order_relaxed);
++			g_sw2_slice_us[b].fetch_add(us, std::memory_order_relaxed);
++			if (us >= 50)
++				g_sw2_slice_long_cycles.fetch_add(reached - sw2_from, std::memory_order_relaxed);
++		}
++#endif
+ 		pxAssertMsg(reached >= m_iop_pos, "run_slice moved the IOP backwards");
+ 		if (reached < m_iop_pos)
  			reached = m_iop_pos;
  		m_iop_pos = reached;
  		ApplyDueItems();
@@ -3929,7 +3966,7 @@ index 78834b23b5..edc12ef080 100644
  	void Thread::ThreadedLoop()
  	{
  		while (!m_ee.shutdown.load(std::memory_order_acquire))
-@@ -452,26 +490,26 @@ namespace IopThread
+@@ -452,26 +521,26 @@ namespace IopThread
  			ParkUntil([&] { return !still_held(); });
  	}
  
@@ -3965,7 +4002,7 @@ index 78834b23b5..edc12ef080 100644
  				return true;
  			if (n < kI2ESpaceSpins)
  				SpinHint();
-@@ -492,6 +530,7 @@ namespace IopThread
+@@ -492,6 +561,7 @@ namespace IopThread
  
  		m_call.fn = fn;
  		m_call.arg = arg;
@@ -3973,7 +4010,7 @@ index 78834b23b5..edc12ef080 100644
  		// Pairs with the acquire CAS in ServeCall().
  		m_call.state.store(kCallPosted, std::memory_order_release);
  		m_calls_posted.Add();
-@@ -529,8 +568,6 @@ namespace IopThread
+@@ -529,8 +599,6 @@ namespace IopThread
  		}
  	}
  
@@ -3982,7 +4019,7 @@ index 78834b23b5..edc12ef080 100644
  	bool Thread::ShouldStop()
  	{
  		m_stop_checks.Add();
-@@ -584,9 +621,19 @@ namespace IopThread
+@@ -584,9 +652,19 @@ namespace IopThread
  			m_i2e.Pop();
  			taken++;
  			if (item.kind == I2EKind::CallOnEE)
@@ -4004,7 +4041,7 @@ index 78834b23b5..edc12ef080 100644
  		}
  		m_i2e_drained.Add(taken);
  		return taken;
-@@ -603,6 +650,7 @@ namespace IopThread
+@@ -603,6 +681,7 @@ namespace IopThread
  
  		void (*fn)(void*) = m_call.fn;
  		void* arg = m_call.arg;
@@ -4012,7 +4049,7 @@ index 78834b23b5..edc12ef080 100644
  		const bool was_in_call = m_in_call;
  		m_in_call = true;
  		fn(arg);
-@@ -615,14 +663,15 @@ namespace IopThread
+@@ -615,14 +694,15 @@ namespace IopThread
  		m_sema.NotifyOfWork(); // not filtered: the IOP may be asleep waiting for exactly this
  	}
  
@@ -4031,7 +4068,7 @@ index 78834b23b5..edc12ef080 100644
  		// What the IOP was doing when the wait began, read before the wake-up below: asleep (or on its
  		// way), so the EE also waits for it to wake, or idle and awake, watching a watermark that gives it
  		// less than S_min to run.
-@@ -641,7 +690,7 @@ namespace IopThread
+@@ -641,7 +721,7 @@ namespace IopThread
  			if (m_i2e.MayHaveItems())
  				DrainI2E();
  			const u64 pos = m_iop.pos_pub.load(std::memory_order_acquire);
@@ -4040,7 +4077,7 @@ index 78834b23b5..edc12ef080 100644
  			{
  				m_last_seen_iop_pos = pos;
  				reached = true;
-@@ -655,8 +704,15 @@ namespace IopThread
+@@ -655,8 +735,15 @@ namespace IopThread
  			}
  		}
  		m_ee.spinning.store(false, std::memory_order_relaxed);
@@ -4057,7 +4094,7 @@ index 78834b23b5..edc12ef080 100644
  		m_lag_stall_ns.Add(stall_ns);
  		if (found_parked)
  		{
-@@ -671,8 +727,39 @@ namespace IopThread
+@@ -671,8 +758,39 @@ namespace IopThread
  		return reached;
  	}
  
@@ -4097,7 +4134,7 @@ index 78834b23b5..edc12ef080 100644
  		if (!m_e2i.TryPush(stamp, kind, arg))
  		{
  			if (!WaitForE2ISpace(stamp, kind, arg))
-@@ -692,7 +779,6 @@ namespace IopThread
+@@ -692,7 +810,6 @@ namespace IopThread
  		return true;
  	}
  
@@ -4105,7 +4142,7 @@ index 78834b23b5..edc12ef080 100644
  	bool Thread::WaitForE2ISpace(u64 stamp, u16 kind, u32 arg)
  	{
  		// Making room takes the IOP consuming, which it cannot do while it is held, while it is
-@@ -732,8 +818,6 @@ namespace IopThread
+@@ -732,8 +849,6 @@ namespace IopThread
  		return queued;
  	}
  
@@ -4114,7 +4151,7 @@ index 78834b23b5..edc12ef080 100644
  	void Thread::AcquireHold(HoldKind kind)
  	{
  		// The IOP is already stopped for a hold taken inside another, inside a CallOnEE function, in
-@@ -765,10 +849,8 @@ namespace IopThread
+@@ -765,10 +880,8 @@ namespace IopThread
  		m_ee.spinning.store(true, std::memory_order_relaxed);
  		WakeIfParked(WakeSite::SpinEntry);
  
@@ -4127,7 +4164,7 @@ index 78834b23b5..edc12ef080 100644
  		const bool may_sleep = (kind == HoldKind::Lifecycle);
  		const auto begin = std::chrono::steady_clock::now();
  		bool sleeping = false;
-@@ -841,6 +923,7 @@ namespace IopThread
+@@ -841,6 +954,7 @@ namespace IopThread
  	{
  		pxAssertMsg(m_hold_depth > 0 || !m_running, "Resync() needs the IOP held or stopped");
  		m_e2i.Reset();
@@ -4135,7 +4172,7 @@ index 78834b23b5..edc12ef080 100644
  		m_i2e.Reset();
  		m_e2i_kicks.TakeAll();
  		m_ee_wm_local = ee_cycle;
-@@ -852,8 +935,6 @@ namespace IopThread
+@@ -852,8 +966,6 @@ namespace IopThread
  		m_iop.pos_pub.store(iop_pos, std::memory_order_relaxed);
  	}
  
@@ -4144,7 +4181,7 @@ index 78834b23b5..edc12ef080 100644
  	u64 Thread::LockstepCall(u32 kind, u64 arg)
  	{
  		pxAssertMsg(m_running && m_mode == IopThreadMode::Lockstep, "a Lockstep handoff needs a running Lockstep thread");
-@@ -891,6 +972,16 @@ namespace IopThread
+@@ -891,6 +1003,16 @@ namespace IopThread
  		return static_cast<size_t>(LockstepCall(kLsApplyUpTo, stamp));
  	}
  
@@ -4161,7 +4198,7 @@ index 78834b23b5..edc12ef080 100644
  	void Thread::LockstepLoop()
  	{
  		u64 done = 0;
-@@ -906,11 +997,25 @@ namespace IopThread
+@@ -906,11 +1028,25 @@ namespace IopThread
  				if (m_host.HasPending())
  					m_host.RunPending();
  
@@ -4191,7 +4228,7 @@ index 78834b23b5..edc12ef080 100644
  					m_iop.pos_pub.store(m_iop_pos, std::memory_order_relaxed);
  					m_ls.result = m_iop_pos;
  				}
-@@ -946,7 +1051,43 @@ namespace IopThread
+@@ -946,7 +1082,43 @@ namespace IopThread
  		}
  	}
  
@@ -4236,7 +4273,7 @@ index 78834b23b5..edc12ef080 100644
  
  	Thread::Ticket Thread::PostHostCommand(HostCommandQueue::Command command)
  	{
-@@ -982,6 +1123,11 @@ namespace IopThread
+@@ -982,6 +1154,11 @@ namespace IopThread
  		s.emu_hold_requests = m_emu_hold_requests.Get();
  		s.emu_hold_stall_ns = m_emu_hold_stall_ns.Get();
  		s.sif_ee_pumps = m_sif_ee_pumps.Get();
@@ -4248,7 +4285,7 @@ index 78834b23b5..edc12ef080 100644
  		s.hold_requests = m_hold_requests.Get();
  		s.hold_markers = m_hold_markers.Get();
  		s.hold_spin_iterations = m_hold_spin_iterations.Get();
-@@ -995,6 +1141,20 @@ namespace IopThread
+@@ -995,6 +1172,20 @@ namespace IopThread
  		s.wakes_dropped = m_wakes_dropped.Get();
  		s.stop_checks = m_stop_checks.Get();
  		s.handoffs = m_handoffs.Get();
@@ -5182,7 +5219,7 @@ index a175b832f2..6ec5282ed3 100644
  	extern IopThreadMode s_mode __attribute__((visibility("hidden")));
  #else
 diff --git a/pcsx2/IopThread/IopThreadVm.cpp b/pcsx2/IopThread/IopThreadVm.cpp
-index 036a217de0..7d0b958d9c 100644
+index 036a217de0..b7f244b41e 100644
 --- a/pcsx2/IopThread/IopThreadVm.cpp
 +++ b/pcsx2/IopThread/IopThreadVm.cpp
 @@ -1,8 +1,10 @@
@@ -5205,7 +5242,16 @@ index 036a217de0..7d0b958d9c 100644
  #include "VMManager.h"
  
  #include "common/ARCADE.h"
-@@ -44,18 +48,26 @@ namespace IopThread
+@@ -38,24 +42,35 @@
+ #include <thread>
+ #include <utility>
+ 
++#ifdef __SWITCH__
++extern "C" int sw2_iop_rules_off;
++#endif
+ namespace IopThread
+ {
+ 	Thread g_thread;
  
  	bool g_start_hold_pending = false;
  
@@ -5235,7 +5281,7 @@ index 036a217de0..7d0b958d9c 100644
  		std::optional<ScopedHold> s_pause_hold;
  
  		// The hold that keeps a Threaded thread started inside an event test stopped until the next one (g_start_hold_pending).
-@@ -64,26 +76,53 @@ namespace IopThread
+@@ -64,26 +79,53 @@ namespace IopThread
  		// The table the IOP thread applies E2I items with. Null is the real one (tests swap it).
  		const E2IActions* s_e2i_actions = nullptr;
  
@@ -5298,7 +5344,7 @@ index 036a217de0..7d0b958d9c 100644
  		u64 RunIopSliceThreaded(u64 from, u64 target)
  		{
  			IOP_SIDE_ASSERT();
-@@ -91,12 +130,16 @@ namespace IopThread
+@@ -91,12 +133,16 @@ namespace IopThread
  			const s64 owed = static_cast<s64>(target - from);
  			const s32 budget = static_cast<s32>(std::clamp<s64>(owed, INT32_MIN / 2, INT32_MAX / 2));
  			s32 remaining = budget;
@@ -5315,7 +5361,7 @@ index 036a217de0..7d0b958d9c 100644
  				iopEventAction = false;
  			}
  			iopEventTest();
-@@ -107,14 +150,14 @@ namespace IopThread
+@@ -107,14 +153,14 @@ namespace IopThread
  			return from + static_cast<u64>(std::max<s64>(ran, 0));
  		}
  
@@ -5332,7 +5378,7 @@ index 036a217de0..7d0b958d9c 100644
  					hwIntcIrq(INTC_SBUS);
  					break;
  				case I2EKind::PauseRequest:
-@@ -128,23 +171,84 @@ namespace IopThread
+@@ -128,23 +174,87 @@ namespace IopThread
  			}
  		}
  
@@ -5376,6 +5422,9 @@ index 036a217de0..7d0b958d9c 100644
 +			cfg.mask = LagRule::Bit(LagRule::IdleOutstanding) | LagRule::Bit(LagRule::Stream) | LagRule::Bit(LagRule::Window);
 +			cfg.window = kRequestWindow;
 +			cfg.window_close_on_reply = false;
++#ifdef __SWITCH__
++			cfg.mask &= ~static_cast<u32>(::sw2_iop_rules_off); // tests: LagRule::Bit() of rules to leave off
++#endif
 +			return cfg;
 +		}
 +
@@ -5419,7 +5468,7 @@ index 036a217de0..7d0b958d9c 100644
  			params.fpcr = EmuConfig.Cpu.FPUFPCR;
  			params.stack_size = VMManager::EMU_THREAD_STACK_SIZE;
  			if (s_mode == IopThreadMode::Threaded)
-@@ -157,8 +261,21 @@ namespace IopThread
+@@ -157,8 +267,21 @@ namespace IopThread
  			else
  			{
  				params.run_slice = RunIopSlice;
@@ -5442,7 +5491,7 @@ index 036a217de0..7d0b958d9c 100644
  			params.ee_cycle = [] { return static_cast<u64>(cpuRegs.cycle); };
  			params.should_stop = [] {
  				const VMState state = VMManager::GetState();
-@@ -185,8 +302,6 @@ namespace IopThread
+@@ -185,8 +308,6 @@ namespace IopThread
  		}
  	} // namespace
  
@@ -5451,7 +5500,7 @@ index 036a217de0..7d0b958d9c 100644
  	HostCpuInfo CurrentHostInfo()
  	{
  #if defined(ARCH_ARM64)
-@@ -194,7 +309,13 @@ namespace IopThread
+@@ -194,7 +315,13 @@ namespace IopThread
  #else
  		constexpr bool is_arm64 = false;
  #endif
@@ -5465,7 +5514,7 @@ index 036a217de0..7d0b958d9c 100644
  	}
  
  	VmConditions CurrentVmConditions()
-@@ -218,7 +339,11 @@ namespace IopThread
+@@ -218,7 +345,11 @@ namespace IopThread
  
  	void ChooseModeFor(const HostCpuInfo& host, const VmConditions& vm)
  	{
@@ -5478,7 +5527,7 @@ index 036a217de0..7d0b958d9c 100644
  	}
  
  	void ChooseModeForReset()
-@@ -274,8 +399,11 @@ namespace IopThread
+@@ -274,8 +405,11 @@ namespace IopThread
  			StopRunningThread();
  			Console.WriteLn(Color_StrongGreen, "IOP thread: stopped.");
  		}
@@ -5490,7 +5539,7 @@ index 036a217de0..7d0b958d9c 100644
  			PerformanceMetrics::SetIOPThread(g_thread.GetThreadHandle());
  			const char* const names[] = {"Off", "Lockstep", "Threaded"};
  			Console.WriteLn(Color_StrongGreen, "IOP thread: started in %s mode.", names[static_cast<int>(s_mode)]);
-@@ -321,10 +449,10 @@ namespace IopThread
+@@ -321,10 +455,10 @@ namespace IopThread
  			g_thread.ReapplyFpcr(EmuConfig.Cpu.FPUFPCR);
  	}
  
@@ -5503,7 +5552,7 @@ index 036a217de0..7d0b958d9c 100644
  		if (g_thread.IsRunning())
  			g_thread.Resync(cpuRegs.cycle, IopPosition());
  	}
-@@ -363,8 +491,6 @@ namespace IopThread
+@@ -363,8 +497,6 @@ namespace IopThread
  		return g_thread.GetStats();
  	}
  
@@ -5512,7 +5561,7 @@ index 036a217de0..7d0b958d9c 100644
  	namespace
  	{
  		ViolationHandler s_violation_handler = &FailOnViolation;
-@@ -480,8 +606,6 @@ namespace IopThread
+@@ -480,8 +612,6 @@ namespace IopThread
  		s_violation_handler(Side::Ee, where);
  	}
  
@@ -5521,7 +5570,7 @@ index 036a217de0..7d0b958d9c 100644
  	const E2IActions kRealE2IActions = {
  		[] { psxHBlankStart(); },
  		[] { psxHBlankEnd(); },
-@@ -505,6 +629,7 @@ namespace IopThread
+@@ -505,6 +635,7 @@ namespace IopThread
  					break;
  			}
  		},
@@ -5529,7 +5578,7 @@ index 036a217de0..7d0b958d9c 100644
  	};
  
  	void ApplyE2IItem(const E2IItem& item, const E2IActions& actions)
-@@ -529,6 +654,10 @@ namespace IopThread
+@@ -529,6 +660,10 @@ namespace IopThread
  			case E2IKind::Call:
  				actions.job(item.arg);
  				break;
@@ -5540,7 +5589,7 @@ index 036a217de0..7d0b958d9c 100644
  			default:
  				pxFailRel("unknown E2I item kind");
  				break;
-@@ -550,21 +679,24 @@ namespace IopThread
+@@ -550,21 +685,24 @@ namespace IopThread
  			{
  				if (g_thread.PostE2I(stamp, kind, arg))
  				{
@@ -5572,7 +5621,7 @@ index 036a217de0..7d0b958d9c 100644
  				pxAssertMsg(g_thread.IopIsStopped() || VMManager::GetState() == VMState::Stopping || VMManager::GetState() == VMState::Shutdown,
  					"an EE-to-IOP item could not be queued");
  				if (!g_thread.IopIsStopped())
-@@ -576,7 +708,113 @@ namespace IopThread
+@@ -576,7 +714,113 @@ namespace IopThread
  		ApplyE2IItem(E2IItem{stamp, kind, 0, arg}, s_e2i_actions ? *s_e2i_actions : kRealE2IActions);
  	}
  
@@ -5687,7 +5736,7 @@ index 036a217de0..7d0b958d9c 100644
  
  	bool TryPostToIop(HostCommandQueue::Command command)
  	{
-@@ -588,8 +826,6 @@ namespace IopThread
+@@ -588,8 +832,6 @@ namespace IopThread
  		Host::RunOnCPUThread(std::move(fn), false);
  	}
  
@@ -5696,7 +5745,7 @@ index 036a217de0..7d0b958d9c 100644
  	bool LockstepActive()
  	{
  		return g_thread.IsRunning() && g_thread.Mode() == IopThreadMode::Lockstep;
-@@ -597,7 +833,12 @@ namespace IopThread
+@@ -597,7 +839,12 @@ namespace IopThread
  
  	void RunLockstepSlice()
  	{
@@ -5710,7 +5759,7 @@ index 036a217de0..7d0b958d9c 100644
  
  		// A pause the IOP asked for from inside the slice: the CPU thread makes it, and leaves its
  		// execution loop, exactly where Off would have made it.
-@@ -628,8 +869,6 @@ namespace IopThread
+@@ -628,8 +875,6 @@ namespace IopThread
  		Cpu->ExitExecution();
  	}
  
@@ -5719,7 +5768,7 @@ index 036a217de0..7d0b958d9c 100644
  	namespace
  	{
  		void PauseTheVm()
-@@ -681,6 +920,50 @@ namespace IopThread
+@@ -681,6 +926,50 @@ namespace IopThread
  		return s_min_slice;
  	}
  
@@ -5770,7 +5819,7 @@ index 036a217de0..7d0b958d9c 100644
  	void SetThreadedIdleSpinNs(u32 ns)
  	{
  		s_idle_spin_ns = ns;
-@@ -691,16 +974,90 @@ namespace IopThread
+@@ -691,16 +980,90 @@ namespace IopThread
  		return s_idle_spin_ns;
  	}
  
@@ -7705,7 +7754,7 @@ index a30af66e8d..95e228447b 100644
  	const a64::Register dst = memDestD();
  	armAsm->Asr(dst, rt, _Sa_ + 32);
 diff --git a/pcsx2/arm64/microVU-arm64.cpp b/pcsx2/arm64/microVU-arm64.cpp
-index 3b9272619b..2b217a75d6 100644
+index 3b9272619b..96c73c480c 100644
 --- a/pcsx2/arm64/microVU-arm64.cpp
 +++ b/pcsx2/arm64/microVU-arm64.cpp
 @@ -1182,6 +1182,10 @@ void mVUGenerateModelStubs(mV)
@@ -7719,6 +7768,33 @@ index 3b9272619b..2b217a75d6 100644
  	EECycleRate::NoteVuReset(mVU.index);
  
  #ifdef mVUcacheTrace
+@@ -2378,10 +2382,16 @@ static void mVU0ArmParkedSpin()
+ 	mVU0ParkedSpin = offA | (blk->spinExitOnEq ? 1u : 0u) | (offB << 16);
+ }
+ 
++#ifdef __SWITCH__
++u64 g_sw2_vu0_calls = 0, g_sw2_vu0_runs = 0, g_sw2_vu0_sync_exact = 0; // SW2PS2 stats (EE thread): Execute calls, dispatches, exact syncs // SW2PS2 stats: Execute calls, dispatches, VU cycles given (EE thread)
++#endif
+ void recMicroVU0::Execute(u32 cycles)
+ {
+ 	// Whatever runs below can move the parked block; re-armed on the way out.
+ 	mVU0ParkedSpin = 0;
++#ifdef __SWITCH__
++	g_sw2_vu0_calls++;
++#endif
+ #ifdef PCSX2_RECOMPILER_TESTS
+ 	mvu_test_hooks::g_vu0Executes++;
+ #endif
+@@ -2399,6 +2409,9 @@ void recMicroVU0::Execute(u32 cycles)
+ 		// breaking block's hostEntry (mVU.cycleBreak); re-enter it directly,
+ 		// skipping mVUlookupProg. Consume-once: every other exit kind (E-bit,
+ 		// T/D/M-bit) leaves the slot empty and takes the full path.
++#ifdef __SWITCH__
++		g_sw2_vu0_runs++;
++#endif
+ 		void* const resume = std::exchange(microVU0.resumeEntry, nullptr);
+ 		if (resume)
+ 			((mVUrecCallResume)microVU0.startFunctResume)(resume, cycles);
 diff --git a/pcsx2/arm64/microVU_Compile-arm64.inl b/pcsx2/arm64/microVU_Compile-arm64.inl
 index fd08604592..88c958208d 100644
 --- a/pcsx2/arm64/microVU_Compile-arm64.inl
@@ -8945,3 +9021,152 @@ index 60eab3205d..c266b52755 100644
  	u32 GetGprInterp  (u32 reg_idx) const { return static_cast<u32>(GetGpr64Interp(reg_idx)); }
  	u32 GetGprJit     (u32 reg_idx) const { return static_cast<u32>(GetGpr64Jit(reg_idx)); }
  	u64 GetHi64Interp() const;
+diff --git a/pcsx2/SIO/Memcard/MemoryCardFile.cpp b/pcsx2/SIO/Memcard/MemoryCardFile.cpp
+index 3dc480eb0a..4a897a19f0 100644
+--- a/pcsx2/SIO/Memcard/MemoryCardFile.cpp
++++ b/pcsx2/SIO/Memcard/MemoryCardFile.cpp
+@@ -167,6 +167,11 @@ static bool IsConquestCard(std::FILE* fp)
+ 
+ // --------------------------------------------------------------------------------------
+ //  FileMemoryCard
++#ifdef __SWITCH__
++extern "C" int sw2_mcd_ram_copy; // 0: off (tests: "mcdRamCopy": false)
++#else
++static constexpr int sw2_mcd_ram_copy = 1;
++#endif
+ // --------------------------------------------------------------------------------------
+ // Provides thread-safe direct file IO mapping.
+ //
+@@ -184,6 +189,11 @@ protected:
+ 	// At m_chkaddr our checksum would land in that card's own pages.
+ 	bool m_overwrite[8] = {};
+ 	u32 m_chkaddr = 0;
++	// SW2PS2: a copy of each card in memory. Reads are served from it; writes go to it and, as before, to the file.
++	// On the Switch each card read was a synchronous SD card read on the IOP thread - ~250 a second, ~0.4 ms each,
++	// in Tekken Tag's fights, which poll the card - and the EE waited for the IOP through every one. Empty: no copy.
++	std::vector<u8> m_ram[8];
++	bool RamCopy(uint slot, u32 adr, size_t size) const { return !m_ram[slot].empty() && static_cast<u64>(adr) + size <= m_ram[slot].size(); }
+ 
+ public:
+ 	FileMemoryCard();
+@@ -360,6 +370,19 @@ void FileMemoryCard::Open()
+ 				if (read_result == 0)
+ 					Host::ReportErrorAsync("Memory Card Read Failed", "Error reading memory card.");
+ 			}
++
++			m_ram[slot].clear();
++			if (sw2_mcd_ram_copy && m_fileSize[slot] > 0 && m_fileSize[slot] <= (256 << 20))
++			{
++				m_ram[slot].resize(static_cast<size_t>(m_fileSize[slot]));
++				if (FileSystem::FSeek64(m_file[slot], 0, SEEK_SET) != 0 ||
++					std::fread(m_ram[slot].data(), m_ram[slot].size(), 1, m_file[slot]) != 1)
++				{
++					Console.Warning("McdSlot %d: could not read the card into memory; reading it from the file", slot);
++					m_ram[slot].clear();
++					m_ram[slot].shrink_to_fit();
++				}
++			}
+ 		}
+ 	}
+ }
+@@ -398,6 +421,8 @@ void FileMemoryCard::Close()
+ 
+ 		std::fclose(m_file[slot]);
+ 		m_file[slot] = nullptr;
++		m_ram[slot].clear();
++		m_ram[slot].shrink_to_fit();
+ 
+ 		if (m_filenames[slot].ends_with(".bin") || m_filenames[slot].ends_with(".mc2"))
+ 		{
+@@ -474,6 +499,11 @@ s32 FileMemoryCard::Read(uint slot, u8* dest, u32 adr, int size)
+ 		memset(dest, 0, size);
+ 		return 1;
+ 	}
++	if (size > 0 && RamCopy(slot, adr, static_cast<size_t>(size)))
++	{
++		std::memcpy(dest, m_ram[slot].data() + adr, static_cast<size_t>(size));
++		return 1;
++	}
+ 	if (!Seek(mcfp, adr))
+ 		return 0;
+ 	return std::fread(dest, size, 1, mcfp) == 1;
+@@ -508,7 +538,9 @@ s32 FileMemoryCard::Save(uint slot, const u8* src, u32 adr, int size)
+ 		// possibly unrelated write had left in the buffer, then wrote the result to the card --
+ 		// corrupting a sector the console never asked to change. Refusing the write leaves the
+ 		// sector as it was, which the console can retry.
+-		if (std::fread(m_currentdata.data(), size, 1, mcfp) != 1)
++		if (RamCopy(slot, adr, static_cast<size_t>(size)))
++			std::memcpy(m_currentdata.data(), m_ram[slot].data() + adr, static_cast<size_t>(size));
++		else if (std::fread(m_currentdata.data(), size, 1, mcfp) != 1)
+ 		{
+ 			Host::ReportErrorAsync("Memory Card Read Failed", "Error reading memory card.");
+ 			return 0;
+@@ -544,6 +576,8 @@ s32 FileMemoryCard::Save(uint slot, const u8* src, u32 adr, int size)
+ 
+ 	if (std::fwrite(m_currentdata.data(), size, 1, mcfp) == 1)
+ 	{
++		if (RamCopy(slot, adr, static_cast<size_t>(size)))
++			std::memcpy(m_ram[slot].data() + adr, m_currentdata.data(), static_cast<size_t>(size));
+ 		// Get the sector out of the stdio buffer now. Nothing else in this path flushes, so
+ 		// the last write of a save sequence would otherwise sit in the buffer until the next
+ 		// card access or fclose. On a host that can kill the process while the VM is paused
+@@ -583,7 +617,10 @@ s32 FileMemoryCard::EraseBlock(uint slot, u32 adr)
+ 
+ 	u8 buf[MC2_ERASE_SIZE];
+ 	std::memset(buf, 0xff, sizeof(buf));
+-	return std::fwrite(buf, sizeof(buf), 1, mcfp) == 1;
++	const bool written = std::fwrite(buf, sizeof(buf), 1, mcfp) == 1;
++	if (written && RamCopy(slot, adr, sizeof(buf)))
++		std::memset(m_ram[slot].data() + adr, 0xff, sizeof(buf));
++	return written;
+ }
+ 
+ u64 FileMemoryCard::GetCRC(uint slot)
+diff --git a/pcsx2/arm64/iCOP2-arm64.cpp b/pcsx2/arm64/iCOP2-arm64.cpp
+index 01b30f85cc..f056a6ba24 100644
+--- a/pcsx2/arm64/iCOP2-arm64.cpp
++++ b/pcsx2/arm64/iCOP2-arm64.cpp
+@@ -1388,9 +1388,15 @@ extern void _vu0WaitMicro();
+ // wrapper thinning only, no timing change.) Pinned by EeVu0SyncThin.*.
+ 
+ // Exact catch-up (interlocked COP2 ops) — vu0Sync minus the wrapper.
++#ifdef __SWITCH__
++extern u64 g_sw2_vu0_sync_exact; // SW2PS2 stats (EE thread)
++#endif
+ void vu0SyncThin()
+ {
+ 	const s32 runCycles = static_cast<s32>(static_cast<s64>(cpuRegs.cycle - VU0.cycle));
++#ifdef __SWITCH__
++	g_sw2_vu0_sync_exact++;
++#endif
+ 	if (runCycles >= 0)
+ 		CpuVU0->Execute(runCycles);
+ }
+diff --git a/pcsx2/VU0micro.cpp b/pcsx2/VU0micro.cpp
+index 1e2081d4cf..552be5431f 100644
+--- a/pcsx2/VU0micro.cpp
++++ b/pcsx2/VU0micro.cpp
+@@ -36,6 +36,9 @@ static __fi void vu0SetMicroFlags(u32* flags, u32 value)
+ #endif
+ }
+ 
++#ifdef __SWITCH__
++extern "C" int sw2_vu0_instant;
++#endif
+ void vu0ExecMicro(u32 addr) {
+ 	VUM_LOG("vu0ExecMicro %x", addr);
+ 
+@@ -67,4 +70,13 @@ void vu0ExecMicro(u32 addr) {
+ 	CpuVU0->SetStartPC(VU0.VI[REG_TPC].UL << 3);
+ 	_vuExecMicroDebug(VU0);
+ 	CpuVU0->ExecuteBlock(1);
++#ifdef __SWITCH__
++	// SW2PS2 "VU0 timing: Fast" (sw2_vu0_instant, set per game by the front end; 0 = Accurate): run the new program on
++	// for up to this many VU cycles now, instead of in the slices every later COP2 instruction's sync gives it (Tekken
++	// Tag: ~3 million VU0 dispatches a second, ~13% of the EE's time). A program that ends inside the cap is done before
++	// the EE goes on, so those syncs find VU0 idle. One still running after it (a long program, or one waiting on the
++	// EE) carries on as before. VU0's results are then ready early, never late.
++	if (sw2_vu0_instant > 0 && (VU0.VI[REG_VPU_STAT].UL & 0x1))
++		CpuVU0->Execute(static_cast<u32>(sw2_vu0_instant));
++#endif
+ }

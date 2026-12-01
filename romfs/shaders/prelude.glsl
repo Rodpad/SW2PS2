@@ -24,12 +24,24 @@ uniform sampler2D rgbTex;       // the NES picture itself (also when tex is the 
 uniform vec2 nesOff;            // its cropped region, NES pixels
 uniform vec2 nesSrc;
 uniform float boost;            // brightness boost exponent (1 = off)
+uniform float upscale;          // picture rows per console line: 2 or 4 at a higher internal resolution
 out vec4 fragColor;
 
 vec3 fetch(ivec2 i) { i = clamp(i, ivec2(0), ivec2(src) - 1); return texelFetch(tex, ivec2(srcOff) + i, 0).rgb; }
 vec3 fetchAt(vec2 p) { return fetch(ivec2(floor(p))); }
 vec3 lin(vec2 p) { p = clamp(p, vec2(0.5), src - 0.5); return texture(tex, (srcOff + p) / texSize).rgb; }
 float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+// Console lines: CRT shaders draw their scanlines on the lines the PS2 sent (448 or so), not on the rows of a
+// picture rendered at 2x or 4x, so every internal resolution gets the same scanlines and only the detail within
+// each line changes. (Drawn on 892 rows on a 1080-row screen, scanlines beat against the pixels: coarse bands.)
+float upY() { return max(upscale, 1.0); }
+float consoleLines() { return src.y / upY(); }
+// The colour of console line `line` at source column i: the middle of its rows (exact at 1x).
+vec3 fetchLine(int i, float line) {
+  float y = clamp((floor(line) + 0.5) * upY(), 0.5, src.y - 0.5);
+  float x = float(clamp(i, 0, int(src.x) - 1)) + 0.5;
+  return texture(tex, (srcOff + vec2(x, y)) / texSize).rgb;
+}
 // NES-pixel helpers (the picture's own grid, independent of the NTSC signal):
 // fetchNes = exact NES colour (for edge tests); srcAt = the current source's
 // colour at an NES-pixel position (the signal is 3 columns per pixel).

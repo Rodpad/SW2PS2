@@ -214,6 +214,13 @@ extern int sw2_blending_explicit __attribute__((weak));
 static const vector<string> READBACKS = {"Accurate", "Fast"};
 static vector<string> fastReadbackGames;  // explicit Fast (older settings)
 static std::map<string, int> gameReadback;  // 0 Auto, 1 Accurate, 2 Fast
+// VU0 timing, per game: Fast (the default) runs each VU0 micro program on for up to VU0_FAST_CYCLES as it starts,
+// instead of in the slices every later COP2 instruction's sync gives it; Accurate keeps the PS2's timing. Fast took
+// Tekken Tag's fights from 7-9% late frames to 1-2% (2026-12-01); six games looked the same either way.
+static std::map<string, int> gameVu0;  // 0 Auto (Fast), 1 Accurate, 2 Fast
+static constexpr int VU0_FAST_CYCLES = 4096;
+static int autoVu0Instant = -1;  // tests ("vu0Instant": cycles, 0 = Accurate)
+extern "C" int sw2_vu0_instant __attribute__((weak));  // the core's setting (VU0micro.cpp), read at each program start
 static int autoReadback = -1;  // test runs: -1 = the game's own setting  // Fast = PCSX2-style single precision (sw2_fast_fpu)
 static const char* EE_SPEED_VALUES[4] = {"100% (Normal Speed)", "75% (Underclock)", "60% (Underclock)", "50% (Underclock)"};
 // EE cycle skip: fewer emulated CPU cycles per frame (a speed hack; games with spare CPU time run the
@@ -224,7 +231,6 @@ static int ps2CycleSkip = 0;  // global default (Settings)
 // Per game: index into {"Auto", <EE_SPEEDS>...} / {"Auto", <CYCLE_SKIPS>...}; 0 (Auto) = the built-in
 // value for known heavy games (gameSpeedDefaults), else the global setting.
 static std::map<string, int> gameRate, gameSkip, gameRes;  // gameRes: 0 = the global resolution, else RESOLUTIONS index + 1
-static double tuneQuietUntil = 0; static bool slowNoticeShown = false; static std::deque<double> tuneWin;  // slowdown notice (see slowdownNotice)
 // Per-game CPU timing from the community-tested AetherSX2/NetherSX2 playable lists (Darkelf2024,
 // CC BY 4.0; see source/speedlist.inc and tools/make_speedlist.py). Matched on the normalised title
 // (the file name). Only the EE cycle rate and skip are used -- they change no effects; the lists'
@@ -309,6 +315,11 @@ static bool fastReadback(const string& name) {
   auto rb = gameReadback.find(name);
   if (rb != gameReadback.end() && rb->second > 0) return rb->second == 2;
   return true;
+}
+static int vu0InstantCycles(const string& name) {
+  if (autoVu0Instant >= 0) return autoVu0Instant;
+  auto it = gameVu0.find(name);
+  return it != gameVu0.end() && it->second == 1 ? 0 : VU0_FAST_CYCLES;
 }
 static int effectiveSkip(const string& name) {
   auto it = gameSkip.find(name); if (it != gameSkip.end() && it->second > 0) return it->second - 1;
@@ -468,7 +479,8 @@ static const char* switchButtonName(int bit) {
   return bit >= 0 && bit < 28 ? N[bit] : "";
 }
 // Automated test (autotest.json, see main): overrides apply to one run and are not saved.
-static bool autoTest = false, autoAgent = false, autoWaiting = false;
+static bool autoTest = false, autoAgent = false, autoWaiting = false, autoUnthrottled = false, autoUnthrottledOn = false;
+extern "C" void sw2ax_set_unthrottled(int on) __attribute__((weak));
 static bool autoNoActivity = true;  // test: no periodic appletReportUserIsActive unless "activity": true
 static double autoActivityNext = 0;
 static bool autoActivityLogged = false;
@@ -507,7 +519,7 @@ static unsigned autoMeasuredFrames = 0;
 static vector<float> autoFrameGaps;
 static vector<float> autoGameIntervals;
 static double autoPrevSwap = 0;
-static constexpr double AUTO_LOW_WARMUP_MS = 3000;
+static double AUTO_LOW_WARMUP_MS = 3000;  // "warmup": seconds after the state loads before measuring (default 3)
 static bool autoLowWindowStarted = false, autoSkipFirstGameInterval = false;
 static vector<std::pair<string, string>> autoOptions;  // extra core options for the current test run
 static string autoLabel;
@@ -663,6 +675,7 @@ static Json settingsJson(const GameVals& g) {
   j.set("display", Json::number(displayMode)); j.set("rewind", Json::boolean(rewindOn)); j.set("ffMode", Json::number(ffMode)); j.set("ffSpeed", Json::number(ffSpeed));
   j.set("ps2Renderer", Json::number(ps2Renderer)); j.set("ps2Resolution", Json::number(ps2Resolution)); j.set("ps2EeSpeed", Json::number(ps2EeSpeed)); j.set("ps2Fpu", Json::number(ps2Fpu)); j.set("ps2CycleSkip", Json::number(ps2CycleSkip));
   { Json rb = Json::object(); for (auto& kv : gameReadback) if (kv.second) rb.set(kv.first, Json::number(kv.second)); j.set("gameReadback", rb); }
+  { Json vu = Json::object(); for (auto& kv : gameVu0) if (kv.second) vu.set(kv.first, Json::number(kv.second)); j.set("gameVu0", vu); }
   { Json b = Json::object(); for (auto& kv : gameBlending) if (kv.second) b.set(kv.first, Json::number(kv.second)); j.set("gameBlending", b); }
   { Json r = Json::object(), k = Json::object(); for (auto& kv : gameRate) if (kv.second) r.set(kv.first, Json::number(kv.second)); for (auto& kv : gameSkip) if (kv.second) k.set(kv.first, Json::number(kv.second)); j.set("gameRate", r); j.set("gameSkip", k);
     Json rs = Json::object(); for (auto& kv : gameRes) if (kv.second) rs.set(kv.first, Json::number(kv.second)); j.set("gameRes", rs); j.set("res1x", Json::boolean(true)); j.set("debugLog", Json::boolean(debugLog)); j.set("touch", Json::boolean(touchControls)); j.set("menuButton", Json::number(menuButtonMode)); j.set("detailsPanel", Json::boolean(detailsPanel)); j.set("gridView", Json::boolean(gridView)); j.set("artAsked", Json::boolean(artAsked)); j.set("gameTitles", Json::boolean(gameTitles)); j.set("theme", Json::number(themeIndex)); j.set("themeName", Json::string(THEMES[themeIndex].name));
@@ -723,6 +736,7 @@ static void applySettingsJson(const Json& v) {
 
   if (const Json* r = v.get("gameRate")) if (r->type == Json::OBJ) { gameRate.clear(); for (auto& kv : r->o) if (kv.second.isNum()) gameRate[kv.first] = pick(&kv.second, EE_SPEEDS.size() + 1, 0); }
   if (const Json* r = v.get("gameReadback")) if (r->type == Json::OBJ) { gameReadback.clear(); for (auto& kv : r->o) if (kv.second.isNum()) gameReadback[kv.first] = pick(&kv.second, 3, 0); }
+  if (const Json* r = v.get("gameVu0")) if (r->type == Json::OBJ) { gameVu0.clear(); for (auto& kv : r->o) if (kv.second.isNum()) gameVu0[kv.first] = pick(&kv.second, 3, 0); }
   if (const Json* r = v.get("gameBlending")) if (r->type == Json::OBJ) { gameBlending.clear(); for (auto& kv : r->o) if (kv.second.isNum()) gameBlending[kv.first] = pick(&kv.second, BLENDING_LEVELS.size() + 1, 0); }
   if (const Json* r = v.get("gameRes")) if (r->type == Json::OBJ) { gameRes.clear(); for (auto& kv : r->o) if (kv.second.isNum()) gameRes[kv.first] = pick(&kv.second, RESOLUTIONS.size() + 1, 0); }
   if (!v.get("zfastDefault") && shader == 2) shader = 6;  // zfast CRT became the default shader (2026-11-19); once, for settings saved on the old default
@@ -1060,6 +1074,7 @@ static void showFrame() {
   int w = C->width(), h = C->height();
   if (w <= 0 || h <= 0 || w > 2560 || h > 2048) return;  // nothing shown yet
   if (w != W || h != H) { record("frame size %dx%d (was %dx%d)", w, h, W, H); W = w; H = h; fitPicture(); crtKey.clear(); applyCrt(); }
+  gfx::pictureSetUpscale(picture, (float)renderScale);  // CRT shaders draw scanlines on the PS2's lines at 2x/4x too
 #ifdef SW2_VK
   if (ps2core_vulkan()) {  // the core's Vulkan frame, copied to host memory (vkpresent)
     int vw = 0, vh = 0;
@@ -1277,7 +1292,6 @@ static void loadState(bool quietIfNone, int n) {
     showToast("State load failed"); return;
   }
   C->audio_reset();
-  tuneQuietUntil = nowMs() + 10000; tuneWin.clear();
   showToast("Loaded slot " + std::to_string(n));
 }
 static int newestSlot() {
@@ -1480,10 +1494,10 @@ static void startGame(const Rom& rom, bool biosOnly = false) {
   ps2core_option("pcsx2_sw_renderer_threads", "3");
   const int rate = autoFixedSettings ? ps2EeSpeed : effectiveRate(rom.name);
   const int skip = autoFixedSettings ? autoCycleSkip : effectiveSkip(rom.name);
-  tuneQuietUntil = nowMs() + 12000; slowNoticeShown = false; tuneWin.clear();
   ps2core_option("pcsx2_ee_cycle_rate", EE_SPEED_VALUES[rate]);
   ps2core_option("pcsx2_ee_cycle_skip", CYCLE_SKIP_VALUES[skip]);
   ps2core_option("pcsx2_hw_download_mode", fastReadback(rom.name) ? "Unsynchronized" : "Accurate");
+  if (&sw2_vu0_instant) { sw2_vu0_instant = vu0InstantCycles(rom.name); record("VU0 timing: %s (%d cycles)", sw2_vu0_instant ? "Fast" : "Accurate", sw2_vu0_instant); }
   { auto it = gameBlending.find(rom.name); int b = !autoFixedSettings && it != gameBlending.end() ? it->second : 0;
     // Default: the game database decides (its recommended level, minimum and caps) over a Basic base;
     // a level the player chose is used as it is
@@ -1847,6 +1861,11 @@ static void applyReadbackLive() {
   const bool f = fastReadback(running->name); ps2core_option("pcsx2_hw_download_mode", f ? "Unsynchronized" : "Accurate");
   record("live: %s GPU readbacks %s", running->name.c_str(), f ? "Fast" : "Accurate");
 }
+static void applyVu0Live() {
+  const int c = vu0InstantCycles(running->name);
+  if (&sw2_vu0_instant) sw2_vu0_instant = c;  // read at each VU0 program start: no restart needed
+  record("live: %s VU0 timing %s", running->name.c_str(), c ? "Fast" : "Accurate");
+}
 static void applyBlendingChoice(int b) {
   if (&sw2_blending_explicit) sw2_blending_explicit = b > 0 ? 1 : 0;  // Default (0): the game database decides, over Basic
   const string& level = BLENDING_LEVELS[b > 0 ? b - 1 : 1];
@@ -1872,10 +1891,10 @@ static void resetGameSettings() {
     if (running->perGame) { running->perGame = false; setGameValues(running->globalVals); }
     gamePadMaps.erase(running->name);
     const string name = running->name;
-    gameRate.erase(name); gameSkip.erase(name); gameRes.erase(name); gameReadback.erase(name); gameBlending.erase(name); gameMultitap.erase(name);
+    gameRate.erase(name); gameSkip.erase(name); gameRes.erase(name); gameReadback.erase(name); gameVu0.erase(name); gameBlending.erase(name); gameMultitap.erase(name);
     widescreenGames.erase(std::remove(widescreenGames.begin(), widescreenGames.end(), name), widescreenGames.end());
     fastReadbackGames.erase(std::remove(fastReadbackGames.begin(), fastReadbackGames.end(), name), fastReadbackGames.end());
-    applyRateLive(); applySkipLive(); applyReadbackLive(); applyBlendingLive(); applyResolutionLive();
+    applyRateLive(); applySkipLive(); applyReadbackLive(); applyVu0Live(); applyBlendingLive(); applyResolutionLive();
     ps2core_option("armsx2_multitap", multitapFor(name) ? "enabled" : "disabled");
     pictureChanged(); saveSettings(); mode = "menu"; openMenu();
     showToast("Game settings reset", 2500);
@@ -1907,6 +1926,10 @@ static vector<MenuItem> menuItemsFor(int cat, bool adv) {
           [] { auto it = gameReadback.find(running->name); return it != gameReadback.end() ? it->second : 0; },
           [](int v) { fastReadbackGames.erase(std::remove(fastReadbackGames.begin(), fastReadbackGames.end(), running->name), fastReadbackGames.end()); gameReadback[running->name] = v; },
           [] { saveSettings(); applyReadbackLive(); }),
+      opt("VU0 timing", [] { return vector<string>{"Auto (Fast)", "Accurate", "Fast"}; },
+          [] { auto it = gameVu0.find(running->name); return it != gameVu0.end() ? it->second : 0; },
+          [](int v) { gameVu0[running->name] = v; },
+          [] { saveSettings(); applyVu0Live(); }),
       opt("Blending accuracy", [] { vector<string> a = {"Default (game database)"}; for (const auto& x : BLENDING_LEVELS) a.push_back(x); return a; },
           [] { auto it = gameBlending.find(running->name); return it == gameBlending.end() ? 0 : it->second; },
           [](int v) { gameBlending[running->name] = v; }, [] { saveSettings(); applyBlendingLive(); }),
@@ -2503,6 +2526,11 @@ static void runFrame(u64 bits, u64 bits2, bool behindMenu) {
     ffAcc += FF_FACTOR[ffSpeed] * (hz120 ? std::min(loopGapMs, 50.0) * NES_RATE / 1000 : 1);  // per shown frame
     due = (int)ffAcc; ffAcc -= due;
   }
+  // Tests ("unthrottled": true): after the state loads, run frames back to back so the emulated fps measures how
+  // fast the emulator can go, not whether it keeps up with 60 (a steadier figure for comparing builds).
+  const bool unthrottled = autoUnthrottled && autoTest && !autoAwaitingState && running;
+  if (unthrottled != autoUnthrottledOn && sw2ax_set_unthrottled) { autoUnthrottledOn = unthrottled; sw2ax_set_unthrottled(unthrottled); record("autotest: core frame limiter %s", unthrottled ? "off" : "on"); }
+  if (unthrottled) due = 4;
   if (due <= 0) { workMs += nowMs() - t0; return; }
 
   int p = 0, p2 = 0;
@@ -2520,7 +2548,7 @@ static void runFrame(u64 bits, u64 bits2, bool behindMenu) {
     }
     bool last = i == due - 1;
     bool ok;
-    if (last) ok = emulateShown(p, p2, fastForward ? 0 : runAhead, !fastForward);
+    if (last) ok = emulateShown(p, p2, fastForward || unthrottled ? 0 : runAhead, !fastForward && !unthrottled);
     else { C->set_audio_discard(1); ok = C->frame(p, p2, 0) >= 0; C->audio_take(); C->set_audio_discard(0); }
     if (!ok) { quitGame(); showMessage("Something went wrong:\nEmulation stopped.", [] { mode = "browser"; }); return; }
     emuCount++;
@@ -2608,6 +2636,9 @@ extern "C" __attribute__((weak)) int sw2_softprot;
 extern "C" __attribute__((weak)) unsigned long long sw2_softprot_stats[4];
 extern int sw2_iop_thread __attribute__((weak));
 extern int sw2_iop_lag __attribute__((weak));
+extern int sw2_iop_idle_spin_us __attribute__((weak));
+extern "C" int sw2_iop_rules_off __attribute__((weak));
+extern "C" int sw2_mcd_ram_copy __attribute__((weak));
 extern int sw2_gs_back __attribute__((weak));
 extern int sw2_no_pacing __attribute__((weak));
 extern int sw2_db_effects __attribute__((weak));
@@ -2640,7 +2671,7 @@ static void logThreads() {
   tickPrev = now;
   if (sw2ax_ee_usage) { snprintf(b, sizeof b, " ARMSX2 EE:%.0f%% VU:%.0f%% GS:%.0f%%", sw2ax_ee_usage(), sw2ax_vu_usage(), sw2ax_gs_usage()); line += b; }
   if (sw2ax_memory) { unsigned u, t, hf; sw2ax_memory(&u, &t, &hf); snprintf(b, sizeof b, " mem %u/%u MB heap free %u MB", u, t, hf); line += b; }
-  if (sw2ax_iop_stats) { char ib[320]; sw2ax_iop_stats(ib, sizeof ib); line += ib; }
+  if (sw2ax_iop_stats) { char ib[1200]; sw2ax_iop_stats(ib, sizeof ib); line += ib; }
   if (sw2ax_event_stats) { unsigned long long ev[4]; sw2ax_event_stats(ev); char eb[120]; snprintf(eb, sizeof eb, " | event tests %llu (counter %llu, interrupt %llu, neither %llu)", ev[0], ev[1], ev[2], ev[3]); line += eb; }
   if (sw2ax_frame_counts) {  // per second: game frames shown, screen refreshes that repeated one, frames never shown
     static unsigned long long ps, pr, pd; unsigned long long cs, cr, cd; sw2ax_frame_counts(&cs, &cr, &cd);
@@ -2663,28 +2694,8 @@ static void logThreads() {
  * start. Seconds below 50% (loading stalls) and the first seconds after a start, a state load or
  * a change don't count. A per-game choice in the in-game menu turns it off for that game. */
 extern "C" __attribute__((weak)) float sw2ax_speed();
-static int autoTuneTest = -1;  // test runs: "autotune": true shows the notice (default off)
-// A game held below full speed starves the audio (rate control absorbs only ~0.5%), so it stutters.
-// Tell the player once per session which settings help; change nothing ourselves -- a lower CPU
-// speed can cost the game frames, so the trade is theirs to make.
-static void slowdownNotice(double t) {
-  if (!running || running->bios || !sw2ax_speed || mode != "running" || slowNoticeShown) return;
-  if (autoTest && autoTuneTest != 1) return;
-  if (t < tuneQuietUntil) return;
-  const double speed = sw2ax_speed() / 100.0;
-  if (speed < 0.5) return;  // loading or a stall, not a steady shortfall
-  tuneWin.push_back(speed); if (tuneWin.size() > 5) tuneWin.pop_front();
-  if (tuneWin.size() < 5) return;
-  int slow = 0; double sum = 0; for (double s : tuneWin) { sum += s; if (s < 0.985) slow++; }
-  if (slow < 4 || sum / tuneWin.size() >= 0.98) return;
-  slowNoticeShown = true;
-  record("slowdown: %s at %.1f%% of full speed, notice shown", running->name.c_str(), 100 * sum / tuneWin.size());
-  showToast(renderScale >= 4 ? "Slowdown detected. A lower resolution (Advanced options), CPU speed or more CPU cycle skip in the game menu may help"
-                              : "Slowdown detected. A lower CPU speed or more CPU cycle skip in the game menu may help", 7000);
-}
 static void updateStats(double t) {
   if (!running || t - statsAt < 1000) return;
-  slowdownNotice(t);
   logThreads();
   double secs = (t - statsAt) / 1000, avg, low;
   videoFps(avg, low);
@@ -2813,6 +2824,9 @@ static std::unordered_map<u64, u32> profVu0Instructions;
 extern "C" bool sw2ax_vu0_sample(u64, u32*, u32*) __attribute__((weak));
 extern "C" u32 sw2_jit_guest_pc(u64 host, u64* block_start);
 static Handle profEE = 0;
+extern "C" volatile u64 sw2_iop_slice_start __attribute__((weak));
+extern "C" int sw2_iop_slice_diag __attribute__((weak));
+static bool profLongSlices = false;  // "profiop": "long": sample the IOP thread only inside slices running over 50 us
 static Result profRc1 = 0, profRc2 = 0; static int profCtx = -1;
 static void profMain(void*);
 static void profMain(void*) {
@@ -2831,6 +2845,10 @@ static void profMain(void*) {
   while (profOn) {
     if (profEE) {
       ThreadContext tc;
+      if (profLongSlices && &sw2_iop_slice_start) {
+        const u64 st = sw2_iop_slice_start;
+        if (!st || armGetSystemTick() - st < 960) { svcSleepThread(20000ULL); continue; }  // 960 ticks = 50 us
+      }
       Result r1 = svcSetThreadActivity(profEE, ThreadActivity_Paused);
       if (R_FAILED(r1)) profRc1 = r1;
       if (R_SUCCEEDED(r1)) {
@@ -3036,12 +3054,14 @@ static bool autoStartRun() {
   const Json* g = j->get("game") ? j->get("game") : autoJson.get("game"); const Json* sl = j && j->get("slot") ? j->get("slot") : autoJson.get("slot"); const Json* sec = autoJson.get("seconds");
   int slot = sl && sl->isNum() ? (int)sl->n : 1; double seconds = sec && sec->isNum() ? sec->n : 20;
   ps2Renderer = pick(j->get("renderer"), RENDERERS.size(), 0); ps2Resolution = pick(j->get("resolution"), RESOLUTIONS.size(), 0);
+  { const Json* wu = j->get("warmup") ? j->get("warmup") : autoJson.get("warmup");
+    AUTO_LOW_WARMUP_MS = wu && wu->isNum() && wu->n >= 0 ? wu->n * 1000 : 3000; }
   ps2EeSpeed = pick(j->get("eeSpeed"), EE_SPEEDS.size(), 1);  // (as players get it: 75%)
   ps2Fpu = pick(j->get("fpu"), FPU_MODES.size(), 0);
   { const Json* rb = j->get("readback"); autoReadback = rb && rb->isNum() ? (int)rb->n : autoFixedSettings ? 0 : -1; }
   cpuClock = pick(j->get("clock"), CPU_CLOCKS.size(), 2);  // 0 normal, 1 boost mode, 2 maximum
   gpuClock = pick(j->get("gpu"), GPU_CLOCKS.size(), 0);
-  if (&sw2_prof_gs) { const Json* pg = j->get("profgs"); sw2_prof_gs = pg && pg->isBool() && pg->b; }
+  if (&sw2_prof_gs) { const Json* pg = j->get("profgs"); const Json* pi = j->get("profiop"); profLongSlices = pi && pi->isStr() && pi->s == "long"; if (&sw2_iop_slice_diag) { const Json* sd = j->get("iopSliceDiag"); sw2_iop_slice_diag = profLongSlices || (sd && sd->isBool() && sd->b); } sw2_prof_gs = (pi && ((pi->isBool() && pi->b) || profLongSlices)) ? 2 : pg && pg->isBool() && pg->b; }
   const Json* gsSpin = j->get("gsSpinWait");
   if (&sw2_gs_spin_wait) sw2_gs_spin_wait = gsSpin && gsSpin->isBool() && gsSpin->b;
   const Json* eeWait = j->get("eeWaitCycles");
@@ -3065,13 +3085,17 @@ static bool autoStartRun() {
   if (&sw2_no_pacing) { const Json* np = j->get("nopacing"); sw2_no_pacing = !(np && np->isBool() && !np->b); }  // default off; "nopacing": false turns it back on
   if (&sw2_gs_back) { const Json* gb = j->get("gsback"); sw2_gs_back = gb && gb->isBool() && gb->b; }
   if (&sw2_iop_lag) { const Json* il = j->get("ioplag"); sw2_iop_lag = il && il->isNum() ? (int)il->n : 98304; }
+  { const Json* vi = j->get("vu0Instant"); autoVu0Instant = vi && vi->isNum() ? std::max(0, (int)vi->n) : -1; }
+  if (&sw2_mcd_ram_copy) { const Json* mc = j->get("mcdRamCopy"); sw2_mcd_ram_copy = !(mc && mc->isBool() && !mc->b); }
+  { const Json* un = j->get("unthrottled"); autoUnthrottled = un && un->isBool() && un->b; }
+  if (&sw2_iop_rules_off) { const Json* ro = j->get("iopRulesOff"); sw2_iop_rules_off = ro && ro->isNum() ? (int)ro->n : 0; }
+  if (&sw2_iop_idle_spin_us) { const Json* is = j->get("iopIdleSpinUs"); sw2_iop_idle_spin_us = is && is->isNum() ? (int)is->n : 0; }
   if (&sw2_iop_thread) { const Json* it = j->get("iopthread"); sw2_iop_thread = !(it && it->isBool() && !it->b); }  // default on
   if (&sw2_smc_off) { const Json* so = j->get("smcoff"); sw2_smc_off = so && so->isBool() && so->b; }  // test only
   if (&sw2_vuaot) { const Json* va = j->get("vuaot"); sw2_vuaot = va && va->isBool() && va->b; }
   { const Json* adapt = j->get("adaptiveAudio"); adaptiveAudio = !adapt || !adapt->isBool() || adapt->b; }
   if (&sw2_audio_stretch) { const Json* st = j->get("stretch"); sw2_audio_stretch = st && st->isBool() ? st->b : adaptiveAudio; }
   { const Json* ms = j->get("measured"); skipMeasured = ms && ms->isBool() && !ms->b; }
-  { const Json* at = j->get("autotune"); autoTuneTest = at && at->isBool() ? (at->b ? 1 : 0) : -1; }
   const Json* preciseMfifo = j->get("mfifoPreciseNotify");
   if (&sw2_mfifo_precise_notify) sw2_mfifo_precise_notify = !preciseMfifo || !preciseMfifo->isBool() || preciseMfifo->b;
   const Json* kickLight = j->get("vuKickLight");
@@ -3792,6 +3816,24 @@ int main(int argc, char** argv) {
           for (size_t i = 0; i < k; i++) worstSum += autoFrameGaps[i];
           emu1PercentLow = 1000.0 / (worstSum / k);
           emuWorstMs = autoFrameGaps[0];
+        }
+        if (autoGameIntervals.size() >= 10) {
+          // Per-frame view of the game's frame times, in order (before the sort below): how many frames came late and
+          // by how much, the longest run of late frames, and the time lost against 60 fps. A one-second average hides
+          // a few late frames that the eye and ear still catch.
+          const vector<float>& v = autoGameIntervals;
+          const float limits[] = {17.5f, 20.0f, 25.0f, 34.0f};
+          size_t over[4] = {}; size_t run = 0, longest = 0; double lost = 0, total = 0;
+          for (float x : v) {
+            total += x;
+            for (int k = 0; k < 4; k++) if (x > limits[k]) over[k]++;
+            if (x > 17.5f) { run++; longest = std::max(longest, run); lost += x - 1000.0 / 60.0; } else run = 0;
+          }
+          // Worst 100 ms window: the most frames that missed in any ten consecutive frames.
+          size_t worst10 = 0;
+          for (size_t i = 0; i + 10 <= v.size(); i++) { size_t c = 0; for (size_t k = i; k < i + 10; k++) c += v[k] > 17.5f; worst10 = std::max(worst10, c); }
+          record("autotest: game frames %zu in %.1f s: late >17.5 ms %zu (%.1f%%), >20 %zu, >25 %zu, >34 %zu; longest late run %zu; worst 10-frame window %zu late; time lost %.0f ms",
+                 v.size(), total / 1000, over[0], over[0] * 100.0 / v.size(), over[1], over[2], over[3], longest, worst10, lost);
         }
         double game1PercentLow = 0, gameWorstMs = 0;
         if (autoGameIntervals.size() >= 10) {

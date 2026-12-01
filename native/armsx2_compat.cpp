@@ -181,13 +181,24 @@ extern "C" void sw2ax_after_unload()
 #ifdef SW2_ARMSX2
 #include "pcsx2/Host.h"
 #include "pcsx2/MTGS.h"
+// Tests ("unthrottled"): the core's frame limiter off, so the emulated fps is the emulator's throughput.
+#include "pcsx2/VMManager.h"
+extern "C" void sw2ax_set_unthrottled(int on)
+{
+	if (!VMManager::HasValidVM()) return;
+	Host::RunOnCPUThread([on]() { VMManager::SetLimiterMode(on ? LimiterModeType::Unlimited : LimiterModeType::Nominal); });
+}
 // sw2_prof_gs: sample the GS thread instead (set per test run by the front end).
-extern "C" { int sw2_prof_gs = 0; }
+extern "C" { int sw2_prof_gs = 0; }  // 2: the IOP thread
+static unsigned sw2_iop_thread_handle = 0;
+extern "C" void sw2_note_iop_thread(void) { sw2_iop_thread_handle = threadGetCurHandle(); }
 extern "C" int sw2_thread_total(void)
 {
 	if (!s_sw2_ee_handle)
 	{
-		if (sw2_prof_gs)
+		if (sw2_prof_gs == 2)
+			s_sw2_ee_handle = sw2_iop_thread_handle;
+		else if (sw2_prof_gs)
 			Host::RunOnGSThread([]() { s_sw2_ee_handle = threadGetCurHandle(); });
 		else
 			Host::RunOnCPUThread([]() { s_sw2_ee_handle = threadGetCurHandle(); }, false);
@@ -374,6 +385,11 @@ int sw2_db_effects = 1;
 int sw2_blending_explicit = 0;
 int sw2_shader_log = 0;
 int sw2_no_pacing = 1;  // frame hand-off pacing off: same smoothness measured, no frame held to the next tick
+// sw2_iop_rules_off: tests, LagRule::Bit() of IOP lag rules to switch off ("iopRulesOff").
+// sw2_mcd_ram_copy: memory cards served from a copy in RAM (MemoryCardFile.cpp).
+// sw2_vu0_instant: VU0 timing Fast - VU cycles each micro program runs on as it starts (VU0micro.cpp); 0 = Accurate.
+extern "C" { int sw2_iop_rules_off = 0; int sw2_mcd_ram_copy = 1; int sw2_vu0_instant = 4096; }
+int sw2_iop_idle_spin_us = 0;  // tests: how long the idle IOP thread watches for work before it sleeps (0 = core default, 500 us)
 int sw2_iop_thread = 1;  // on: upstream ARMSX2 IOP thread, lag 98304, no WFE waits on the Switch; read by the core's config set-up (pcsx2-libretro/Main.cpp) at each game load
 #endif
 
@@ -464,6 +480,7 @@ extern "C" void sw2ax_memory(unsigned* used_mb, unsigned* total_mb, unsigned* he
 
 #ifdef SW2_ARMSX2
 #include "pcsx2/IopThread/IopThreadVm.h"
+extern "C" int sw2_iop_slice_diag;  // IopThread.cpp: slice timing on (tests)
 // Per-second view of the IOP thread's statistics (deltas), for the stats line.
 extern "C" void sw2ax_iop_stats(char* out, size_t n)
 {
@@ -472,13 +489,48 @@ extern "C" void sw2ax_iop_stats(char* out, size_t n)
 	static IopThread::Stats prev{};
 	const IopThread::Stats s = IopThread::g_thread.GetStats();
 	auto d = [](u64 a, u64 b) { return (unsigned long long)(a >= b ? a - b : a); };
-	snprintf(out, n, " iop: replies %llu late %llu idle-late %llu (%llu kcyc, max %llu kcyc) | EE lag waits %llu (%llu ms) holds %llu (%llu ms) | IOP idle %llu ms parks %llu wakes %llu",
+	snprintf(out, n, " iop: replies %llu late %llu idle-late %llu (%llu kcyc, max %llu kcyc) | EE lag waits %llu (%llu ms; IOP asleep %llu (%llu ms), idle %llu (%llu ms)) holds %llu (%llu ms) | IOP idle %llu ms parks %llu wakes %llu",
 		d(s.replies, prev.replies), d(s.late_replies, prev.late_replies), d(s.idle_overshoots, prev.idle_overshoots),
 		d(s.idle_overshoot_cycles, prev.idle_overshoot_cycles) / 1000, (unsigned long long)s.idle_overshoot_max / 1000,
 		d(s.lag_spins, prev.lag_spins), d(s.lag_stall_ns, prev.lag_stall_ns) / 1000000,
+		d(s.lag_spins_parked, prev.lag_spins_parked), d(s.lag_parked_stall_ns, prev.lag_parked_stall_ns) / 1000000,
+		d(s.lag_spins_idle, prev.lag_spins_idle), d(s.lag_idle_stall_ns, prev.lag_idle_stall_ns) / 1000000,
 		d(s.emu_hold_requests, prev.emu_hold_requests), d(s.emu_hold_stall_ns, prev.emu_hold_stall_ns) / 1000000,
 		d(s.idle_ns, prev.idle_ns) / 1000000, d(s.parks, prev.parks), d(s.wakes_sent, prev.wakes_sent));
 	prev = s;
+	if (sw2_iop_slice_diag)
+	{  // IOP slice wall times: <5, <20, <50, <200, >=200 us (count/total us)
+		extern std::atomic<u64> g_sw2_slice_hist[5], g_sw2_slice_us[5], g_sw2_slice_long_cycles;
+		static u64 ph[5], pu[5], pl;
+		size_t l = strlen(out);
+		l += snprintf(out + l, l < n ? n - l : 0, " | slices");
+		for (int i = 0; i < 5 && l < n; i++)
+		{
+			const u64 h = g_sw2_slice_hist[i].load(), u = g_sw2_slice_us[i].load();
+			l += snprintf(out + l, n - l, " %llu/%llums", (unsigned long long)(h - ph[i]), (unsigned long long)(u - pu[i]) / 1000);
+			ph[i] = h; pu[i] = u;
+		}
+		const u64 lc = g_sw2_slice_long_cycles.load();
+		if (l < n) snprintf(out + l, n - l, " long-cyc %llu", (unsigned long long)(lc - pl));
+		pl = lc;
+	}
+	{  // VU0 micro programs run from the EE: calls to Execute, dispatches, exact (interlocked) syncs
+		extern u64 g_sw2_vu0_calls, g_sw2_vu0_runs, g_sw2_vu0_sync_exact;
+		static u64 pc, pr, pe;
+		const u64 c = g_sw2_vu0_calls, r = g_sw2_vu0_runs, e = g_sw2_vu0_sync_exact;
+		size_t l = strlen(out);
+		if (l < n) snprintf(out + l, n - l, " | vu0 calls %llu runs %llu exact syncs %llu", (unsigned long long)(c - pc), (unsigned long long)(r - pr), (unsigned long long)(e - pe));
+		pc = c; pr = r; pe = e;
+	}
+	// Which lag rule made event tests tight (IopLagRules.h order: window, idle-outstanding, idle-any, stream, boot, mailbox, poll).
+	static IopThread::LagRulesStats prevRules{};
+	const IopThread::LagRulesStats r = IopThread::g_thread.Rules().Stats();
+	size_t len = strlen(out);
+	len += snprintf(out + len, len < n ? n - len : 0, " | tight: tests %llu", d(r.total_event_tests, prevRules.total_event_tests));
+	for (u32 i = 0; i < IopThread::LagRule::kCount && len < n; i++)
+		if (r.event_tests[i] != prevRules.event_tests[i])
+			len += snprintf(out + len, n - len, " %s %llu", IopThread::LagRule::Name(i), d(r.event_tests[i], prevRules.event_tests[i]));
+	prevRules = r;
 }
 #endif
 int sw2_osd_stats = 0;  // the core's performance overlay level (Vulkan display; front-end stats level)

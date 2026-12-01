@@ -57,7 +57,7 @@ Opened with L + R + L3 + R3 (SL + SR + stick press on a single Joy-Con), in tabs
 - **Game:** resume, save and load state (several slots, with optional auto-load when a game
   starts), save screenshot, cheats, reset, quit.
 - **Emulation**, applied straight away: PS2 CPU speed and cycle skip, GPU readbacks
-  (Accurate / Fast), Switch 2 CPU clock, internal resolution (1x and up), widescreen patches,
+  (Accurate / Fast), VU0 timing (Fast / Accurate), Switch 2 CPU clock, internal resolution (1x and up), widescreen patches,
   and a stats overlay (FPS, full statistics, or with a frame-time graph).
 - **Picture:** aspect ratio (4:3, 16:9, stretch, 1:1), integer or fit scaling, overscan cropping,
   shaders (sharp bilinear, Scale2x, LCD grid, and CRT shaders: CRT-Geom, CRT-Lottes, zfast CRT,
@@ -73,6 +73,11 @@ shown. The default follows PCSX2's game database: each game gets the level it re
 (and any limit it sets), and Basic where it names none. Choosing a level overrides that for
 the game. Lower levels may change visual effects; higher ones can cost speed, mainly at higher
 resolutions.
+
+**VU0 timing** is Fast by default: each VU0 microprogram runs on as soon as the game starts it,
+instead of in many small steps alongside the main CPU. This keeps games that use VU0 heavily at
+full speed (Tekken Tag Tournament's fights, for example). Its results are then ready a little
+earlier than on a PS2. If a game misbehaves, set VU0 timing to Accurate for that game.
 
 ### Cheats
 
