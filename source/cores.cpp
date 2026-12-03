@@ -17,11 +17,7 @@ const char* core_rom_name = "";
 Ps2Input ps2Input[4];
 static std::string dataDir, loadError;
 static void (*logLine)(const char*);
-static bool gpuOn;
 static void coreLog(int level, const char* line) { if (logLine) logLine(line); }
-
-// The core's GL work happens in its own context (uigfx coreEnter/coreLeave).
-struct InCore { InCore() { gfx::coreEnter(); } ~InCore() { gfx::coreLeave(); } };
 
 void ps2core_setup(const char* dir, void (*log)(const char*)) {
   dataDir = dir; logLine = log;
@@ -56,21 +52,7 @@ bool ps2core_find_bios(const char* biosDir, char* path, int size) {
   snprintf(path, size, "%s", found.c_str());
   return true;
 }
-bool ps2core_use_gpu(bool on, int scale, const char** error) {
-  static std::string err;
-  gfx::coreDestroy(); gpuOn = false;
-  ps2_set_gl(NULL, NULL);
-  if (!on) return true;
-  if (!gfx::coreCreate(640 * scale, 512 * scale, err)) { if (error) *error = err.c_str(); return false; }
-  ps2_set_gl([]() -> uintptr_t { return gfx::coreFramebuffer(); }, gfx::coreProc);
-  gpuOn = true;
-  return true;
-}
-bool ps2core_is_gpu() { return ps2_video_is_gpu() != 0; }
-#ifdef SW2_VK
-void ps2core_use_vulkan(bool on) { ps2_set_vulkan(on); }
 bool ps2core_vulkan() { return ps2_vulkan_active() != 0; }
-#endif
 double ps2core_fps() { return ps2_fps(); }
 
 /* ---------------- Audio: volume and rate trim ----------------
@@ -107,7 +89,6 @@ static void pumpAudio() {
 /* ---------------- Core table ---------------- */
 static uint8_t* romAlloc(long) { static uint8_t dummy[16]; return dummy; }  // discs are opened by path
 static const char* load() {
-  InCore in;
   const char* e = ps2_load(core_rom_name && core_rom_name[0] ? core_rom_name : NULL);
   outFrames = 0; rsPos = 0; memset(hist, 0, sizeof hist);
   return e;
@@ -133,18 +114,18 @@ bool ps2core_load_poll(const char** error) {
   if (loadStage.load(std::memory_order_acquire) != 2) return false;
   threadWaitForExit(&loadThread); threadClose(&loadThread); loadStage = 0;
   const char* e = asyncError;
-  if (!e) { InCore in; e = ps2_load_finish(); }
+  if (!e) e = ps2_load_finish();
   outFrames = 0; rsPos = 0; memset(hist, 0, sizeof hist);
   *error = e;
   return true;
 }
-static void unload() { { InCore in; ps2_unload(); } gfx::coreDestroy(); gpuOn = false; ps2_set_gl(NULL, NULL); }
+static void unload() { ps2_unload(); }
 static void noop() {}
-static void reset(int) { InCore in; ps2_reset(); }
+static void reset(int) { ps2_reset(); }
 static int frame(int, int, int) {
   ps2_pad p[4];
   for (int i = 0; i < 4; i++) p[i] = {ps2Input[i].buttons, ps2Input[i].lx, ps2Input[i].ly, ps2Input[i].rx, ps2Input[i].ry};
-  { InCore in; ps2_run(p); }
+  ps2_run(p);
   pumpAudio();
   return 0;
 }
@@ -163,14 +144,13 @@ static uint8_t* sram() { return NULL; }
 static int sramSize() { return 0; }
 static std::vector<char> state;
 static long stateSave() {
-  InCore in;
   long sz = ps2_state_size();
   if (sz <= 0) return 0;
   state.resize(sz);
   return ps2_state_save(state.data(), sz) ? sz : 0;
 }
 static char* stateBuffer(long n) { if (n <= 0) return NULL; state.resize(n); return state.data(); }
-static int stateLoad(long n) { InCore in; return ps2_state_load(state.data(), n); }
+static int stateLoad(long n) { return ps2_state_load(state.data(), n); }
 static int runahead(int, int, int) { return -1; }
 
 const CoreApi PS2_CORE = {

@@ -68,12 +68,14 @@ Opened with L + R + L3 + R3 (SL + SR + stick press on a single Joy-Con), in tabs
 - **Picture:** aspect ratio (4:3, 16:9, stretch, 1:1), integer or fit scaling, overscan cropping,
   shaders (sharp bilinear, Scale2x, LCD grid, and CRT shaders: CRT-Geom, CRT-Lottes, zfast CRT,
   CRT-Easymode, CRT-Aperture, CRT-Royale), signal look (RGB, composite, composite with dot
-  crawl, S-Video), brightness boost, screen curvature, rounded corners and vignette.
+  crawl, S-Video), brightness boost, screen curvature (Very light to Strong), rounded corners with soft edges, and vignette.
   Anti-aliasing (Off / SMAA, applied at once): SMAA (Jimenez et al.) finds stair-stepped edges by
   their shape and smooths them with little blur, at little cost. Off by default. For the cleanest edges, a higher
-  internal resolution works as supersampling. Two options, off by default, from the game's next start: **Force widescreen (where supported)** (the
-  game's 16:9 patch, and a 16:9 picture) and **Force progressive scan (where supported)** (games with a
-  no-interlacing patch draw whole frames instead of alternate lines). Like the other picture settings, these three are set for all games
+  internal resolution works as supersampling. Three options, off by default, from the game's next start: **Force widescreen (where supported)** (the
+  game's 16:9 patch, and a 16:9 picture), **Force progressive scan (where supported)** (games with a
+  no-interlacing patch draw whole frames instead of alternate lines) and **Sharp 2D** (at 2x and above, 2D drawn
+  straight from a texture, such as menu text and HUDs, is sampled on the PS2's own pixel grid, so it no longer picks up
+  thin lines from the graphics beside it). Like the other picture settings, these four are set for all games
   in Settings -> Picture, or for one game in the in-game menu ("Settings for: This game").
 - **Controls:** see below.
 

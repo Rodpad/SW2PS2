@@ -43,12 +43,7 @@ struct Ps2Input { uint32_t buttons; int16_t lx, ly, rx, ry; };  // libretro joyp
 extern Ps2Input ps2Input[4];           // read by frame(); the int pad arguments are ignored
 void ps2core_setup(const char* dataDir, void (*log)(const char* line));  // once at start
 void ps2core_option(const char* key, const char* value);                 // core option (pcsx2_*)
-bool ps2core_use_gpu(bool on, int scale, const char** error);            // before load(): GPU renderer target
-#ifdef SW2_VK
-void ps2core_use_vulkan(bool on);     // before load(): Vulkan renderer + display (vkpresent)
-bool ps2core_vulkan();                // the loaded game shows through the Vulkan display
-#endif
-bool ps2core_is_gpu();                 // the last frame is in the GPU target (video() is stale)
+bool ps2core_vulkan();                // the loaded game shows through the Vulkan display (vkpresent)
 double ps2core_fps();                  // 59.94 (NTSC) or 50 (PAL) for the loaded game
 bool ps2core_load_async(int priority);            // load() on a second thread (false: not started; load as usual)
 bool ps2core_load_ready();             // that load's first part is done (ps2core_load_poll then finishes it)

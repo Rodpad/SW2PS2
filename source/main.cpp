@@ -35,10 +35,8 @@ static const CoreApi* C = &PS2_CORE;
 #include "crt.h"
 #include "uigfx.h"
 #include "stress.h"
-#ifdef SW2_VK
 #include "vkpresent.h"
 extern int sw2_osd_stats;  // native/armsx2_compat.cpp
-#endif
 #include "json.h"
 #include "boxart.h"
 #include "updater.h"
@@ -162,8 +160,8 @@ static const vector<string> BOOSTS = {"Off", "Low", "Medium", "High"};
 static const float BOOST_K[4] = {1.0f, 1.3f, 1.6f, 2.0f};
 
 static const vector<string> SIGNALS = {"RGB", "Composite", "Composite + dot crawl", "S-Video"};
-static const vector<string> CURVATURES = {"Off", "Light", "Medium", "Strong"};
-static const float CURVATURE[4] = {0, 0.03f, 0.055f, 0.09f};
+static const vector<string> CURVATURES = {"Off", "Very light", "Light", "Medium", "Strong"};
+static const float CURVATURE[5] = {0, 0.015f, 0.03f, 0.055f, 0.09f};
 // Latency and playback options (all games).
 static const vector<string> RUN_AHEADS = {"Off", "1 frame", "2 frames"};
 static const vector<string> FRAME_DELAYS = {"Off", "4 ms", "8 ms"};  // 12 ms overran 60 Hz refreshes
@@ -197,12 +195,8 @@ static int runAhead = 0, frameDelay = 0, audioBuffer = 1, displayMode = 1, ffMod
 static bool rewindOn = false;
 static bool sw2_audio_panic_refill = true;
 // PS2 options (apply when a game starts).
-#ifdef SW2_VK
-static const vector<string> RENDERERS = {"GPU (Vulkan)", "Software", "GPU (OpenGL)"};  // Vulkan first: the default (a saved "GPU" becomes Vulkan)
+// Games render with the core's Vulkan renderer (the OpenGL and software renderers were removed).
 static const vector<string> RESOLUTIONS = {"1x (native)", "2x", "3x", "4x"};
-#else
-static const vector<string> RENDERERS = {"GPU", "Software"}, RESOLUTIONS = {"1x (native)", "2x", "3x", "4x"};
-#endif
 // 3x (1.7.0-exp.6): on a 1080-line screen a 448-line game is 1344 lines, shrunk to fit: supersampling for
 // clean edges, cheaper than 4x. Saved indices from before it are moved up once ("res3x").
 static const char* RESOLUTION_VALUES[4] = {"1x (Native)", "2x", "3x", "4x"};
@@ -225,6 +219,7 @@ static std::map<string, int> gameVu0;  // 0 Auto (Fast), 1 Accurate, 2 Fast
 static constexpr int VU0_FAST_CYCLES = 4096;
 static int autoVu0Instant = -1;  // tests ("vu0Instant": cycles, 0 = Accurate)
 static bool autoProgressive = false;  // tests ("progressive": true): Force progressive scan on
+static bool autoSharp = false;  // tests ("sharp": true): Sharp 2D on
 static double autoTelemetrySec = 0, autoTelemetryNext = 0, autoTelemetryStart = 0;  // tests ("telemetry": seconds): clocks, temperatures, battery
 extern "C" int sw2_vu0_instant __attribute__((weak));  // the core's setting (VU0micro.cpp), read at each program start
 static int autoReadback = -1;  // test runs: -1 = the game's own setting  // Fast = PCSX2-style single precision (sw2_fast_fpu)
@@ -332,7 +327,7 @@ static int effectiveSkip(const string& name) {
   if (const SpeedDefault* d = speedDefault(name)) return std::max(d->skip, ps2CycleSkip);
   return ps2CycleSkip;
 }
-static int ps2Renderer = 0, ps2Resolution = 0, ps2EeSpeed = 1, ps2Fpu = 0;
+static int ps2Resolution = 0, ps2EeSpeed = 1, ps2Fpu = 0;
 static int effectiveRes(const string& name) { auto it = gameRes.find(name); return it != gameRes.end() && it->second > 0 ? it->second - 1 : ps2Resolution; }
 static int ps2EeSpeedGlobal() { return ps2EeSpeed; }
 // CPU clock while a game runs: 0 normal, 1 the system's boost mode (CPU 1523 MHz, but the GPU drops
@@ -354,7 +349,6 @@ static int hdVideoMode = 0;  // 0, or the core's GS_VideoMode: 7 720p, 8 1080i, 
 static bool hdWatchArmed = false;  // set once the started game reports a standard-definition mode
 static const int HD_MAX_SCALE = 2;
 static const char* hdModeName(int m) { return m == 7 ? "720p" : m == 8 ? "1080i" : m == 9 ? "1080p" : "SD"; }
-static bool runningHw = false;  // the running game is on a GPU renderer (resolution can change)
 static void applyGpuClock(bool gameOn);  // GPU clock for the setting and resolution (defined with the clocks)
 // Advanced options: hidden by default, leaving what a console's own emulator offers.
 static bool showAdvanced = false;  // default: hidden (also after Reset all settings)
@@ -444,6 +438,9 @@ static vector<string> widescreenGames;  // games shown at 16:9, with the core's 
 // (from its next start) and a 16:9 picture. Progressive Scan: its no-interlacing patch, if it has one
 // (from its next start). widescreenGames: games turned on before the hack became a picture setting.
 static bool widescreenHack = false, progressiveHack = false;
+// Picture -> Sharp 2D: above 1x, the core samples 2D sprites drawn 1:1 from a plain texture (menu text, HUDs) without
+// filtering, so they do not pick up thin lines from their neighbours in the texture (from the next start); off by default.
+static bool sharp2d = false;
 // Settings -> App -> Updates: which GitHub releases the app updates itself from (updater, SW2UI).
 // 0 Stable (full releases), 1 Preview (experimental builds too); -1: not chosen yet, follows this build.
 static int updateChannel = -1;
@@ -473,7 +470,7 @@ static int selected = 0, top = 0, listView = 0, btnIndex = 0;
 static string focusArea = "list";
 static double exitArmed = 0;
 
-struct GameVals { int aspect, scale, crop, crt, palette, faces[NFACE], faces2p[NFACE], turbo, volume, filter, corner, cornerSoft, vignette, vignetteSize, curve, shader, signal, boost, widescreen, progressive, aa; };
+struct GameVals { int aspect, scale, crop, crt, palette, faces[NFACE], faces2p[NFACE], turbo, volume, filter, corner, cornerSoft, vignette, vignetteSize, curve, shader, signal, boost, widescreen, progressive, aa, sharp; };
 struct Running {
   string name, base, stateBase, settingsBase;  // base: <data>/<game> (saves); states and per-game settings in their own folders
   bool battery = false, perGame = false, bios = false;
@@ -665,7 +662,7 @@ static int indexOf(const vector<string>& v, const string& s) { auto it = std::fi
 static string SETTINGS() { return string(DATA_DIR) + "/settings.json"; }
 static GameVals gameValues() {
   GameVals g = {aspectMode, scaleMode, cropMode, crtStyle, paletteMode, {faceMap[0], faceMap[1], faceMap[2], faceMap[3], faceMap[4], faceMap[5]}, {faceMap2[0], faceMap2[1], faceMap2[2], faceMap2[3], faceMap2[4], faceMap2[5]}, turboRate, volumeLevel, audioFilter,
-                cornerRadius, cornerSoftness, vignette, vignetteSize, curvature, shader, signalMode, boost, widescreenHack ? 1 : 0, progressiveHack ? 1 : 0, aaMode};
+                cornerRadius, cornerSoftness, vignette, vignetteSize, curvature, shader, signalMode, boost, widescreenHack ? 1 : 0, progressiveHack ? 1 : 0, aaMode, sharp2d ? 1 : 0};
   return g;
 }
 // The running game's Force widescreen: the picture setting, or on from before it was one.
@@ -685,7 +682,7 @@ static void setGameValues(const GameVals& g) {
   for (int i = 0; i < NFACE; i++) { faceMap[i] = g.faces[i]; faceMap2[i] = g.faces2p[i]; }
   turboRate = g.turbo; volumeLevel = g.volume; audioFilter = g.filter;
   cornerRadius = g.corner; cornerSoftness = g.cornerSoft; vignette = g.vignette; vignetteSize = g.vignetteSize; curvature = g.curve; shader = g.shader; signalMode = g.signal; boost = g.boost;
-  widescreenHack = g.widescreen != 0; progressiveHack = g.progressive != 0; aaMode = g.aa;
+  widescreenHack = g.widescreen != 0; progressiveHack = g.progressive != 0; aaMode = g.aa; sharp2d = g.sharp != 0;
 }
 static void setGameValuesJson(const Json& v) {
   aspectMode = pick(v.get("aspect"), ASPECTS.size(), aspectMode); scaleMode = pick(v.get("scale"), SCALES.size(), scaleMode); cropMode = pick(v.get("crop"), CROPS.size(), cropMode);
@@ -695,12 +692,15 @@ static void setGameValuesJson(const Json& v) {
   volumeLevel = pick(v.get("volume"), VOLUMES.size(), volumeLevel); audioFilter = pick(v.get("filter"), FILTERS.size(), audioFilter);
   cornerRadius = pick(v.get("corner"), CORNER_RADII.size(), cornerRadius); cornerSoftness = pick(v.get("cornerSoft"), CORNER_SOFTNESS.size(), cornerSoftness);
   vignette = pick(v.get("vignette"), VIGNETTES.size(), vignette); vignetteSize = pick(v.get("vignetteSize"), VIGNETTE_SIZES.size(), vignetteSize);
-  curvature = pick(v.get("curvature"), CURVATURES.size(), curvature);
+  // "curve": the index since Very light was added; "curvature": Off, Light, Medium, Strong (settings saved before it)
+  if (const Json* x = v.get("curve")) curvature = pick(x, CURVATURES.size(), curvature);
+  else if (const Json* x = v.get("curvature")) { const int o = pick(x, 4, -1); if (o >= 0) curvature = o ? o + 1 : 0; }
   shader = pick(v.get("shader"), SHADERS.size(), shader);
   signalMode = pick(v.get("signal"), SIGNALS.size(), signalMode);
   boost = pick(v.get("boost"), BOOSTS.size(), boost);
   if (const Json* b = v.get("widescreenHack")) if (b->isBool()) widescreenHack = b->b;
   if (const Json* b = v.get("progressiveHack")) if (b->isBool()) progressiveHack = b->b;
+  if (const Json* b = v.get("sharp2d")) if (b->isBool()) sharp2d = b->b;
   if (const Json* b = v.get("smaa")) if (b->isBool()) aaMode = b->b ? 1 : 0;
   const Json* f = v.get("faces");
   if (f && f->isArr() && f->a.size() == NFACE) for (int i = 0; i < NFACE; i++) faceMap[i] = pick(&f->a[i], FACE_CHOICES.size(), FACE_DEFAULT[i]);
@@ -715,8 +715,8 @@ static Json gameJson(const GameVals& g) {
   j.set("faces", f);
   Json f2 = Json::array(); for (int i = 0; i < NFACE; i++) f2.a.push_back(Json::number(g.faces2p[i]));
   j.set("facesP2", f2); j.set("turbo", Json::number(g.turbo)); j.set("volume", Json::number(g.volume)); j.set("filter", Json::number(g.filter));
-  j.set("corner", Json::number(g.corner)); j.set("cornerSoft", Json::number(g.cornerSoft)); j.set("vignette", Json::number(g.vignette)); j.set("vignetteSize", Json::number(g.vignetteSize)); j.set("curvature", Json::number(g.curve)); j.set("shader", Json::number(g.shader)); j.set("signal", Json::number(g.signal)); j.set("boost", Json::number(g.boost));
-  j.set("widescreenHack", Json::boolean(g.widescreen != 0)); j.set("progressiveHack", Json::boolean(g.progressive != 0)); j.set("smaa", Json::boolean(g.aa == 1));
+  j.set("corner", Json::number(g.corner)); j.set("cornerSoft", Json::number(g.cornerSoft)); j.set("vignette", Json::number(g.vignette)); j.set("vignetteSize", Json::number(g.vignetteSize)); j.set("curve", Json::number(g.curve)); j.set("curvature", Json::number(g.curve > 1 ? g.curve - 1 : g.curve)); j.set("shader", Json::number(g.shader)); j.set("signal", Json::number(g.signal)); j.set("boost", Json::number(g.boost));
+  j.set("widescreenHack", Json::boolean(g.widescreen != 0)); j.set("progressiveHack", Json::boolean(g.progressive != 0)); j.set("smaa", Json::boolean(g.aa == 1)); j.set("sharp2d", Json::boolean(g.sharp != 0));
   return j;
 }
 static Json strings(const vector<string>& v) { Json a = Json::array(); for (auto& s : v) a.a.push_back(Json::string(s)); return a; }
@@ -730,8 +730,8 @@ static Json settingsJson(const GameVals& g) {
   Json f2 = Json::array(); for (int i = 0; i < NFACE; i++) f2.a.push_back(Json::number(g.faces2p[i]));
   j.set("facesP2", f2); j.set("turbo", Json::number(g.turbo)); j.set("palette", Json::number(g.palette));
   j.set("volume", Json::number(g.volume)); j.set("filter", Json::number(g.filter));
-  j.set("corner", Json::number(g.corner)); j.set("cornerSoft", Json::number(g.cornerSoft)); j.set("vignette", Json::number(g.vignette)); j.set("vignetteSize", Json::number(g.vignetteSize)); j.set("curvature", Json::number(g.curve)); j.set("shader", Json::number(g.shader)); j.set("signal", Json::number(g.signal)); j.set("boost", Json::number(g.boost));
-  j.set("widescreenHack", Json::boolean(g.widescreen != 0)); j.set("progressiveHack", Json::boolean(g.progressive != 0)); j.set("smaa", Json::boolean(g.aa == 1));
+  j.set("corner", Json::number(g.corner)); j.set("cornerSoft", Json::number(g.cornerSoft)); j.set("vignette", Json::number(g.vignette)); j.set("vignetteSize", Json::number(g.vignetteSize)); j.set("curve", Json::number(g.curve)); j.set("curvature", Json::number(g.curve > 1 ? g.curve - 1 : g.curve)); j.set("shader", Json::number(g.shader)); j.set("signal", Json::number(g.signal)); j.set("boost", Json::number(g.boost));
+  j.set("widescreenHack", Json::boolean(g.widescreen != 0)); j.set("progressiveHack", Json::boolean(g.progressive != 0)); j.set("smaa", Json::boolean(g.aa == 1)); j.set("sharp2d", Json::boolean(g.sharp != 0));
   Json sorts = Json::array();
   for (int sort : romSortByView) sorts.a.push_back(Json::number(sort));
   j.set("romSortByView", sorts); j.set("playHistory", strings(playHistory));
@@ -741,7 +741,7 @@ static Json settingsJson(const GameVals& g) {
   j.set("advanced", Json::boolean(showAdvanced));
   j.set("runAhead", Json::number(runAhead)); j.set("frameDelay", Json::number(frameDelay)); j.set("audioBuffer", Json::number(audioBuffer));
   j.set("display", Json::number(displayMode)); j.set("rewind", Json::boolean(rewindOn)); j.set("ffMode", Json::number(ffMode)); j.set("ffSpeed", Json::number(ffSpeed));
-  j.set("ps2Renderer", Json::number(ps2Renderer)); j.set("ps2Resolution", Json::number(ps2Resolution)); j.set("ps2EeSpeed", Json::number(ps2EeSpeed)); j.set("ps2Fpu", Json::number(ps2Fpu)); j.set("ps2CycleSkip", Json::number(ps2CycleSkip));
+  j.set("ps2Resolution", Json::number(ps2Resolution)); j.set("ps2EeSpeed", Json::number(ps2EeSpeed)); j.set("ps2Fpu", Json::number(ps2Fpu)); j.set("ps2CycleSkip", Json::number(ps2CycleSkip));
   { Json rb = Json::object(); for (auto& kv : gameReadback) if (kv.second) rb.set(kv.first, Json::number(kv.second)); j.set("gameReadback", rb); }
   { Json vu = Json::object(); for (auto& kv : gameVu0) if (kv.second) vu.set(kv.first, Json::number(kv.second)); j.set("gameVu0", vu); }
   { Json b = Json::object(); for (auto& kv : gameBlending) if (kv.second) b.set(kv.first, Json::number(kv.second)); j.set("gameBlending", b); }
@@ -766,7 +766,7 @@ static void applySettingsJson(const Json& v) {
   Json gv = Json::object();
   if (const Json* f = v.get("faces2")) gv.set("faces", *f);
   if (const Json* f = v.get("facesP2")) gv.set("facesP2", *f);
-  for (const char* k : {"turbo", "palette", "volume", "filter", "aspect", "scale", "crop", "corner", "cornerSoft", "vignette", "vignetteSize", "curvature", "shader", "signal", "boost", "widescreenHack", "progressiveHack", "smaa"}) if (const Json* x = v.get(k)) gv.set(k, *x);
+  for (const char* k : {"turbo", "palette", "volume", "filter", "aspect", "scale", "crop", "corner", "cornerSoft", "vignette", "vignetteSize", "curvature", "curve", "shader", "signal", "boost", "widescreenHack", "progressiveHack", "smaa", "sharp2d"}) if (const Json* x = v.get(k)) gv.set(k, *x);
   setGameValuesJson(gv);
   if (const Json* r = v.get("recent")) if (r->isArr()) { recentGames.clear(); for (auto& x : r->a) if (x.isStr() && (int)recentGames.size() < RECENT_MAX) recentGames.push_back(x.s); }
   romSortByView = DEFAULT_ROM_SORT_BY_VIEW;
@@ -796,7 +796,6 @@ static void applySettingsJson(const Json& v) {
   runAhead = pick(v.get("runAhead"), RUN_AHEADS.size(), runAhead); frameDelay = pick(v.get("frameDelay"), FRAME_DELAYS.size(), frameDelay);
   audioBuffer = pick(v.get("audioBuffer"), AUDIO_BUFFERS.size(), audioBuffer); displayMode = pick(v.get("display"), DISPLAY_MODES.size(), displayMode);
   ffMode = pick(v.get("ffMode"), FF_MODES.size(), ffMode); ffSpeed = pick(v.get("ffSpeed"), FF_SPEEDS.size(), ffSpeed);
-  ps2Renderer = 0;  // always the GPU (Vulkan) renderer
   ps2Resolution = pick(v.get("ps2Resolution"), RESOLUTIONS.size(), ps2Resolution);
   ps2EeSpeed = pick(v.get("ps2EeSpeed"), EE_SPEEDS.size(), ps2EeSpeed);
   if (!v.get("ee75") && ps2EeSpeed == 0) ps2EeSpeed = 1;  // 75% became the default (1.0.2); once, for settings saved on the old 100% default
@@ -1144,7 +1143,7 @@ static void fitPicture() {
 static double emuFrames = 0;
 // The resolution multiplier the running game uses: its setting, or 1x while it is in an HD mode.
 static int wantedRenderScale() {
-  if (!running || !runningHw) return 1;
+  if (!running) return 1;
   const int scale = RESOLUTION_SCALE[autoFixedSettings ? ps2Resolution : effectiveRes(running->name)];
   return hdVideoMode ? std::min(scale, HD_MAX_SCALE) : scale;
 }
@@ -1159,7 +1158,7 @@ static void checkHdVideoMode() {
   if (hd == hdVideoMode) return;
   hdVideoMode = hd;
   const int want = wantedRenderScale();
-  record("video mode: %s%s", hd ? hdModeName(hd) : "standard definition", runningHw && want != renderScale ? (hd ? ", renders at 2x (too big to show above it)" : ", resolution back to the setting") : "");
+  record("video mode: %s%s", hd ? hdModeName(hd) : "standard definition", want != renderScale ? (hd ? ", renders at 2x (too big to show above it)" : ", resolution back to the setting") : "");
   if (want != renderScale) { renderScale = want; ps2core_option("pcsx2_upscale_multiplier", resolutionValueFor(want)); applyGpuClock(true); }
   fitPicture(); crtKey.clear(); applyCrt();
 }
@@ -1173,21 +1172,13 @@ static void showFrame() {
   if (w <= 0 || h <= 0 || w > 2560 || h > 2048) return;  // nothing shown yet
   if (w != W || h != H) { record("frame size %dx%d (was %dx%d)", w, h, W, H); W = w; H = h; fitPicture(); crtKey.clear(); applyCrt(); }
   gfx::pictureSetUpscale(picture, (float)renderScale);  // CRT shaders draw scanlines on the PS2's lines at 2x/4x too
-#ifdef SW2_VK
-  if (ps2core_vulkan()) {  // the core's Vulkan frame, copied to host memory (vkpresent)
-    int vw = 0, vh = 0;
-    if (const uint32_t* px = vkp::grab(&vw, &vh)) {
-      const bool measure = vkp::measuringHandoff();
-      const uint64_t start = measure ? armGetSystemTick() : 0;
-      gfx::pictureUpload(picture, px, vw, vh, vw);
-      if (measure) vkp::recordUpload(armTicksToNs(armGetSystemTick() - start));
-    }
-    gfx::pictureSetFrameCount(picture, (float)emuFrames);
-    return;
+  int vw = 0, vh = 0;  // the core's Vulkan frame, copied to host memory (vkpresent)
+  if (const uint32_t* px = vkp::grab(&vw, &vh)) {
+    const bool measure = vkp::measuringHandoff();
+    const uint64_t start = measure ? armGetSystemTick() : 0;
+    gfx::pictureUpload(picture, px, vw, vh, vw);
+    if (measure) vkp::recordUpload(armTicksToNs(armGetSystemTick() - start));
   }
-#endif
-  if (ps2core_is_gpu()) gfx::pictureFromCore(picture, W, H);
-  else if (C->video()) gfx::pictureUpload(picture, C->video(), W, H, C->video_pitch());
   gfx::pictureSetFrameCount(picture, (float)emuFrames);
 }
 static void applyCrt() {
@@ -1468,7 +1459,7 @@ static void applySwitchClock() {
 // The GPU clock for the setting, now (and its normal rate back when the game ends: gpuRaisedFromHz).
 static u32 gpuRaisedFromHz = 0;
 static void applyGpuClock(bool gameOn) {
-  const bool wantMax = gameOn && (gpuClock == 2 || (gpuClock == 0 && runningHw && renderScale > 1));
+  const bool wantMax = gameOn && (gpuClock == 2 || (gpuClock == 0 && renderScale > 1));
   if (wantMax == (gpuRaisedFromHz != 0)) return;
   if (R_FAILED(clkrstInitialize())) return;
   ClkrstSession gpu;
@@ -1635,28 +1626,15 @@ static void startGame(const Rom& rom, bool biosOnly = false) {
     snprintf(bios, sizeof bios, "%s", slash == string::npos ? p.c_str() : p.c_str() + slash + 1);
     if (&sw2_bios_dir) snprintf(sw2_bios_dir, 512, "%s", folder.rfind("sdmc:", 0) == 0 ? folder.c_str() + 5 : folder.c_str());
   }
-#ifdef SW2_VK
-  bool gpu = ps2Renderer == 2;  // OpenGL
-  const bool vulkan = ps2Renderer == 0;  // the core renders with Vulkan; vkpresent brings its frames to the GL picture
-  ps2core_use_vulkan(vulkan);
-  sw2_osd_stats = 0;  // the front end's own stats show over a Vulkan game too (its frame comes to the GL picture)
-#else
-  bool gpu = ps2Renderer == 0;
-  const bool vulkan = false;
-#endif
+  // The core renders with Vulkan; vkpresent brings its frames to the GL picture
+  sw2_osd_stats = 0;  // the front end's own stats show over the game (its frame comes to the GL picture)
   const int res = autoFixedSettings ? ps2Resolution : effectiveRes(rom.name);
   hdVideoMode = 0;  // the new game starts in standard definition; checkHdVideoMode follows it
   hdWatchArmed = false;
-  renderScale = gpu || vulkan ? RESOLUTION_SCALE[res] : 1;
-  const char* gpuErr = nullptr;
-  if (gpu && !ps2core_use_gpu(true, renderScale, &gpuErr)) { record("GPU renderer unavailable: %s", gpuErr ? gpuErr : "?"); gpu = false; renderScale = 1; }
-  if (!gpu) ps2core_use_gpu(false, 1, nullptr);
-  runningHw = gpu || vulkan;
+  renderScale = RESOLUTION_SCALE[res];
   ps2core_option("pcsx2_bios", bios);
   ps2core_option("pcsx2_fastboot", biosOnly ? "disabled" : "enabled");
-  ps2core_option("pcsx2_renderer", gpu ? "OpenGL" : "Software (SW)");
-  ps2core_option("pcsx2_upscale_multiplier", gpu || vulkan ? RESOLUTION_VALUES[res] : "1x (Native)");
-  ps2core_option("pcsx2_sw_renderer_threads", "3");
+  ps2core_option("pcsx2_upscale_multiplier", RESOLUTION_VALUES[res]);
   const int rate = autoFixedSettings ? ps2EeSpeed : effectiveRate(rom.name);
   const int skip = autoFixedSettings ? autoCycleSkip : effectiveSkip(rom.name);
   ps2core_option("pcsx2_ee_cycle_rate", EE_SPEED_VALUES[rate]);
@@ -1674,6 +1652,9 @@ static void startGame(const Rom& rom, bool biosOnly = false) {
   const bool progressive = !biosOnly && (autoFixedSettings ? autoProgressive : startHack(rom.name, "progressiveHack", progressiveHack));
   ps2core_option("armsx2_no_interlacing_patches", progressive ? "enabled" : "disabled");
   if (progressive) record("Force progressive scan: on (the game's no-interlacing patch, if it has one)");
+  const bool sharp = !biosOnly && (autoFixedSettings ? autoSharp : startHack(rom.name, "sharp2d", sharp2d));
+  ps2core_option("armsx2_sharp_sprites", sharp ? "enabled" : "disabled");
+  if (sharp) record("Sharp 2D: on");
   for (auto& o : autoOptions) ps2core_option(o.first.c_str(), o.second.c_str());
   if (autoFixedSettings) ps2core_option("armsx2_cheats", "disabled");
   {  // leak check across game starts
@@ -1696,7 +1677,7 @@ static void startGame(const Rom& rom, bool biosOnly = false) {
       (unsigned long long)(freeTotal >> 20), (unsigned long long)(freeMax >> 20), used, (unsigned long long)(usedBytes >> 20));
   }
   coreLogLines = 0;  // the core log limit is per game, so a later game's start-up is logged too
-  record("Starting %s: BIOS %s, renderer %s%s, %dx, EE %s, FPU %s, CPU clock %s, cycle skip %s, list entry %s", rom.name.c_str(), bios, gpu || vulkan ? "GPU" : "software", vulkan ? " (Vulkan)" : "", renderScale, EE_SPEEDS[rate].c_str(), FPU_MODES[ps2Fpu].c_str(), CPU_CLOCKS[cpuClock].c_str(), CYCLE_SKIPS[skip].c_str(), speedDefault(rom.name) ? speedDefault(rom.name)->title : "none");
+  record("Starting %s: BIOS %s, %dx, EE %s, FPU %s, CPU clock %s, cycle skip %s, list entry %s", rom.name.c_str(), bios, renderScale, EE_SPEEDS[rate].c_str(), FPU_MODES[ps2Fpu].c_str(), CPU_CLOCKS[cpuClock].c_str(), CYCLE_SKIPS[skip].c_str(), speedDefault(rom.name) ? speedDefault(rom.name)->title : "none");
   applySwitchClock();
   applyGpuClock(!biosOnly);
   if (R_SUCCEEDED(clkrstInitialize())) {  // the clocks this game starts with, for the log
@@ -1707,9 +1688,7 @@ static void startGame(const Rom& rom, bool biosOnly = false) {
     record("clocks at game start: CPU %u MHz, GPU %u MHz", c / 1000000, g / 1000000);
   }
   core_rom_name = biosOnly ? nullptr : romPath.c_str();
-#ifdef SW2_VK
-  if (vulkan) { std::string err; if (!vkp::prepare(err)) record("vulkan: %s", err.c_str()); }
-#endif
+  { std::string err; if (!vkp::prepare(err)) record("vulkan: %s", err.c_str()); }
   loadStartedAt = nowMs();
   // Starting behind fade.inc's early fade: the load runs on a second thread while the screen fades out
   // (startLoaded follows, from the main loop)
@@ -2038,7 +2017,7 @@ static void openCheatsMenu() {
 // The core changes its upscale live (the GS purges its texture cache, a short hitch); the picture
 // geometry follows the new frame size through renderScale.
 static void applyResolutionLive() {
-  if (!running || !runningHw) { showToast("This game runs on the software renderer: resolution stays native", 3000); return; }
+  if (!running) return;
   const int r = effectiveRes(running->name);
   const int want = wantedRenderScale();
   if (want != RESOLUTION_SCALE[r]) showToast(string("The game is in its ") + hdModeName(hdVideoMode) + " mode: " + RESOLUTIONS[r] + " renders at " + std::to_string(want) + "x, as " + RESOLUTIONS[r] + " is too big to show", 4000);
@@ -2121,6 +2100,8 @@ static vector<MenuItem> menuItemsFor(int cat, bool adv) {
           [] { pictureChanged(); showToast(string(widescreenHack ? "16:9 now" : "4:3 now") + (running->perGame ? " for this game" : " for all games") + ". The widescreen patch follows from the next start", 4000); }),
       opt("Force progressive scan (where supported)", [] { return OFF_ON; }, [] { return progressiveHack ? 1 : 0; }, [](int v) { progressiveHack = v != 0; },
           [] { pictureChanged(); showToast(string(progressiveHack ? "On" : "Off") + (running->perGame ? " for this game" : " for all games") + " from the next start (games with a no-interlacing patch)", 4000); }),
+      opt("Sharp 2D", [] { return OFF_ON; }, [] { return sharp2d ? 1 : 0; }, [](int v) { sharp2d = v != 0; },
+          [] { pictureChanged(); showToast(string(sharp2d ? "On" : "Off") + (running->perGame ? " for this game" : " for all games") + " from the next start (at 2x and above)", 4000); }),
       // These apply at once (the core recompiles: a short hitch); saved for this game.
       opt("PS2 CPU speed", [] { vector<string> a = {"Auto (" + EE_SPEEDS[autoRate(running->name)] + ")"}; for (auto& x : EE_SPEEDS) a.push_back(x); return a; },
           [] { auto it = gameRate.find(running->name); return it == gameRate.end() ? 0 : it->second; },
@@ -2190,12 +2171,12 @@ static vector<MenuItem> menuItemsFor(int cat, bool adv) {
   {
     vector<MenuItem> kept;
     static const vector<string> EMU = {"PS2 CPU speed", "PS2 CPU cycle skip", "GPU readbacks", "Blending accuracy", "Switch 2 CPU clock", "GPU clock", "Stats"};
-    static const vector<string> PIC = {"Resolution", "Aspect", "Scale", "Overscan", "Settings for", "Anti-aliasing", "Force widescreen (where supported)", "Force progressive scan (where supported)"};
+    static const vector<string> PIC = {"Resolution", "Aspect", "Scale", "Overscan", "Settings for", "Anti-aliasing", "Force widescreen (where supported)", "Force progressive scan (where supported)", "Sharp 2D"};
     static const vector<string> EFFECTS = {"Signal", "Shader", "Brightness boost", "Curvature", "Corner radius", "Corner softness", "Vignette", "Vignette size"};
     static const vector<string> CTL = {"Pair controllers", "Player 1 buttons", "Player 2 buttons", "Multitap (players 3-4)", "Player 3 buttons", "Player 4 buttons", "Reset buttons to standard"};
     auto catOf = [](const string& l) { return contains(EMU, l) ? 1 : contains(PIC, l) ? 2 : contains(EFFECTS, l) ? 3 : contains(CTL, l) ? 4 : 0; };
     const bool multitap = running && multitapFor(running->name);
-    for (auto& m : items) if ((!running->bios || (m.label != "Reset game settings" && m.label != "Save state" && m.label != "Load state" && m.label != "Cheats..." && m.label != "Force widescreen (where supported)" && m.label != "Force progressive scan (where supported)" && m.label != "Settings for" && m.label != "PS2 CPU speed" && m.label != "PS2 CPU cycle skip" && m.label != "GPU readbacks" && m.label != "Blending accuracy" && m.label != "Resolution" && m.label != "Player 1 buttons" && m.label != "Player 2 buttons" && m.label != "Player 3 buttons" && m.label != "Player 4 buttons" && m.label != "Reset buttons to standard" && m.label != "Multitap (players 3-4)")) && m.label != "Run-ahead" &&
+    for (auto& m : items) if ((!running->bios || (m.label != "Reset game settings" && m.label != "Save state" && m.label != "Load state" && m.label != "Cheats..." && m.label != "Force widescreen (where supported)" && m.label != "Force progressive scan (where supported)" && m.label != "Sharp 2D" && m.label != "Settings for" && m.label != "PS2 CPU speed" && m.label != "PS2 CPU cycle skip" && m.label != "GPU readbacks" && m.label != "Blending accuracy" && m.label != "Resolution" && m.label != "Player 1 buttons" && m.label != "Player 2 buttons" && m.label != "Player 3 buttons" && m.label != "Player 4 buttons" && m.label != "Reset buttons to standard" && m.label != "Multitap (players 3-4)")) && m.label != "Run-ahead" &&
                              (multitap || (m.label != "Player 3 buttons" && m.label != "Player 4 buttons")) && (adv || !contains(ADVANCED_MENU, m.label)) && catOf(m.label) == cat) kept.push_back(m);
     items = kept;
   }
@@ -2332,6 +2313,7 @@ static vector<SettingItem> settingsItems() {
       {"Anti-aliasing", [] { return AA_MODES; }, [] { return aaMode; }, [](int v) { aaMode = v; }},
       {"Force widescreen (where supported)", [] { return OFF_ON; }, [] { return widescreenHack ? 1 : 0; }, [](int v) { widescreenHack = v != 0; }},
       {"Force progressive scan (where supported)", [] { return OFF_ON; }, [] { return progressiveHack ? 1 : 0; }, [](int v) { progressiveHack = v != 0; }},
+      {"Sharp 2D", [] { return OFF_ON; }, [] { return sharp2d ? 1 : 0; }, [](int v) { sharp2d = v != 0; }},
       {"Emulated CPU speed (next start)", [] { return EE_SPEEDS; }, [] { return ps2EeSpeed; }, [](int v) { ps2EeSpeed = v; }},
       {"Emulated CPU cycle skip (next start)", [] { return CYCLE_SKIPS; }, [] { return ps2CycleSkip; }, [](int v) { ps2CycleSkip = v; }},
       {"Vibration", [] { return VIB_LEVELS; }, [] { return vibLevel; }, [](int v) { vibLevel = v; }},
@@ -2387,7 +2369,7 @@ static const vector<string> SETTINGS_CATS = {"Emulation", "Picture", "Effects", 
 static int settingsCat = 0;  // settingsIndex -1: the cursor is on the category tabs
 static int settingsCatOf(const string& label) {
   static const vector<string> EMU = {"Emulated CPU speed (next start)", "Emulated CPU cycle skip (next start)", "Switch 2 CPU clock (next start)", "GPU clock", "Quick-resume save", "Auto-load Quick-resume save", "Audio buffer", "Frame delay (60 Hz)"};
-  static const vector<string> PIC = {"Resolution", "Aspect", "Scale", "Overscan", "Display", "Anti-aliasing", "Force widescreen (where supported)", "Force progressive scan (where supported)"};
+  static const vector<string> PIC = {"Resolution", "Aspect", "Scale", "Overscan", "Display", "Anti-aliasing", "Force widescreen (where supported)", "Force progressive scan (where supported)", "Sharp 2D"};
   static const vector<string> EFFECTS = {"Signal", "Shader", "Brightness boost", "Curvature", "Corner radius", "Corner softness", "Vignette", "Vignette size"};
   static const vector<string> CTL = {"Vibration", "Pair controllers", "Player 1 buttons", "Player 2 buttons", "Multitap (players 3-4)", "Player 3 buttons", "Player 4 buttons", "Reset button mapping"};
   static const vector<string> LIBRARY = {"ROM folder", "Game list view", "Game details panel", "Game names", "Download missing box art and descriptions", "Download all box art and descriptions"};
@@ -2456,10 +2438,10 @@ static bool loadingFadingOut() {
   return now - loadingOutAt < LOADING_FADE_MS;
 }
 // While this thread is held up with "Loading" on screen (the game's display opening, its save state loading), a
-// second thread keeps drawing it. Not with the OpenGL renderer: its core context shares the window.
+// second thread keeps drawing it.
 struct LoadingFrames {
   bool on = false;
-  LoadingFrames() { on = loadingWanted() && !gfx::coreActive() && gfx::presenterStart(drawLoadingText, 4, 0x2A); }
+  LoadingFrames() { on = loadingWanted() && gfx::presenterStart(drawLoadingText, 4, 0x2A); }
   ~LoadingFrames() { if (on) gfx::presenterStop(); }
 };
 #include "memcardsdraw.inc"
@@ -2700,9 +2682,7 @@ static bool emulateShown(int p, int p2, int ahead, bool keepAudio) {
         if (autoTraceVifCopies && sw2ax_trace_vif_copies) sw2ax_trace_vif_copies(true);
         if (autoTraceFrameWork && sw2ax_trace_frame_work) sw2ax_trace_frame_work(true);
         if (autoTraceSpr && sw2ax_trace_spr) sw2ax_trace_spr(true);
-#ifdef SW2_VK
         if (autoMeasureHandoff) vkp::measureHandoff(true);
-#endif
         for (double& stage : phase) stage = 0;
         phaseN = 0;
         record("autotest: measuring %.1f s after %.1f s warmup from loaded state", autoMeasureSeconds, AUTO_LOW_WARMUP_MS / 1000);
@@ -3266,6 +3246,7 @@ static u64 autoButtonBits(const string& n) {
 static int autoRun = 0;
 static void startGame(const Rom& rom, bool biosOnly);
 static int autoShaderPrev = -1;  // the player's shader while a test run overrides it
+static vector<std::pair<int*, int>> autoPicturePrev;  // the player's picture settings while a test run overrides them ("picture")
 static int autoAudioBufferDefault = 1;
 static int autoDisplayDefault = 1;
 static int autoFrameDelayDefault = 0;
@@ -3322,7 +3303,7 @@ static bool autoStartRun() {
   audioBuffer = pick(j->get("audioBuffer"), AUDIO_BUFFERS.size(), autoAudioBufferDefault);
   const Json* g = j->get("game") ? j->get("game") : autoJson.get("game"); const Json* sl = j && j->get("slot") ? j->get("slot") : autoJson.get("slot"); const Json* sec = autoJson.get("seconds");
   int slot = sl && sl->isNum() ? (int)sl->n : 1; double seconds = sec && sec->isNum() ? sec->n : 20;
-  ps2Renderer = pick(j->get("renderer"), RENDERERS.size(), 0); ps2Resolution = pick(j->get("resolution"), RESOLUTIONS.size(), 0);
+  ps2Resolution = pick(j->get("resolution"), RESOLUTIONS.size(), 0);
   { const Json* wu = j->get("warmup") ? j->get("warmup") : autoJson.get("warmup");
     AUTO_LOW_WARMUP_MS = wu && wu->isNum() && wu->n >= 0 ? wu->n * 1000 : 3000; }
   ps2EeSpeed = pick(j->get("eeSpeed"), EE_SPEEDS.size(), 1);  // (as players get it: 75%)
@@ -3356,6 +3337,7 @@ static bool autoStartRun() {
   if (&sw2_iop_lag) { const Json* il = j->get("ioplag"); sw2_iop_lag = il && il->isNum() ? (int)il->n : 98304; }
   { const Json* vi = j->get("vu0Instant"); autoVu0Instant = vi && vi->isNum() ? std::max(0, (int)vi->n) : -1; }
   { const Json* pr = j->get("progressive"); autoProgressive = pr && pr->isBool() && pr->b; }
+  autoSharp = j->get("sharp") && j->get("sharp")->isBool() && j->get("sharp")->b;
   { const Json* tl = j->get("telemetry"); autoTelemetrySec = tl && tl->isNum() ? tl->n : 0; autoTelemetryNext = 0;
     if (autoTelemetrySec > 0) remove((string(DATA_DIR) + "/telemetry.txt").c_str()); }
   autoAa = pick(j->get("aa"), AA_MODES.size(), 0);
@@ -3387,7 +3369,7 @@ static bool autoStartRun() {
   }
   {
     int total = runs && runs->isArr() ? (int)runs->a.size() : 1;
-    string what = "CPU clock " + CPU_CLOCKS[cpuClock] + ", FPU " + FPU_MODES[ps2Fpu] + ", " + RESOLUTIONS[ps2Resolution] + ", " + RENDERERS[ps2Renderer] + ", CPU " + EE_SPEEDS[ps2EeSpeed];
+    string what = "CPU clock " + CPU_CLOCKS[cpuClock] + ", FPU " + FPU_MODES[ps2Fpu] + ", " + RESOLUTIONS[ps2Resolution] + ", CPU " + EE_SPEEDS[ps2EeSpeed];
     for (auto& kv : autoOptions) what += ", " + kv.first + "=" + kv.second;
     autoLabel = "Test " + std::to_string(autoRun + 1) + " of " + std::to_string(total) + " (" + std::to_string((int)seconds) + " s): " + what;
   }
@@ -3414,6 +3396,17 @@ static bool autoStartRun() {
     shader = std::max(0, std::min((int)SHADERS.size() - 1, (int)sh->n)); crtKey.clear(); applyCrt();
     record("autotest: shader %s", SHADERS[shader].c_str());
   }
+  if (const Json* pic = j->get("picture")) if (pic->type == Json::OBJ) {  // picture settings for this run, not saved
+    struct { const char* key; int* value; int n; } keys[] = {{"corner", &cornerRadius, (int)CORNER_RADII.size()}, {"cornerSoft", &cornerSoftness, (int)CORNER_SOFTNESS.size()},
+      {"aspect", &aspectMode, (int)ASPECTS.size()}, {"scale", &scaleMode, (int)SCALES.size()}, {"crop", &cropMode, (int)CROPS.size()},
+      {"curvature", &curvature, (int)CURVATURES.size()}, {"vignette", &vignette, (int)VIGNETTES.size()}};
+    for (auto& k : keys) if (const Json* x = pic->get(k.key)) if (x->isNum()) {
+      autoPicturePrev.push_back({k.value, *k.value});
+      *k.value = std::max(0, std::min(k.n - 1, (int)x->n));
+    }
+    crtKey.clear(); applyCrt();
+    record("autotest: picture %s", pic->dump().c_str());
+  }
   record("autotest: running (%s)", toastText.c_str());
   const Json* measure = j->get("measureAfterLoad");
   const bool measureAfterLoad = slot > 0 && measure && measure->isBool() && measure->b;
@@ -3432,9 +3425,7 @@ static bool autoStartRun() {
   autoSkipFirstGameInterval = false;
   autoRunStart = nowMs();
   autoTestEnd = autoRunStart + (autoAwaitingState ? 65 : seconds + AUTO_LOW_WARMUP_MS / 1000) * 1000;
-#ifdef SW2_VK
   vkp::measureHandoff(autoMeasureHandoff);
-#endif
   if (autoMeasureVulkan && sw2ax_vk_test_counters) sw2ax_vk_test_counters(autoVulkanStart);
   sessionLog = 0;
   autoShots.clear();
@@ -4298,7 +4289,7 @@ int main(int argc, char** argv) {
   if (!sound) showToast("Audio unavailable", 4000);
   {
     // Automated test: /switch/sw2ps2/autotest.json = {"game": "<file name>", "slot": 1, "seconds": 20,
-    // "runs": [{"renderer": 0, "resolution": 0, "eeSpeed": 0, "boost": true, "options": {"pcsx2_x": "y"}}, ...],
+    // "runs": [{"resolution": 0, "eeSpeed": 0, "boost": true, "options": {"pcsx2_x": "y"}}, ...],
     // "repeat": false}. For each run the game starts with those settings, the save state in the slot is
     // loaded (0 = none), statistics go to log.txt every second, and after the last run the app exits.
     // The file is renamed to autotest.done.json unless "repeat" is true.
@@ -4425,7 +4416,7 @@ int main(int argc, char** argv) {
       autoLiveRes.pop_front(); applyResolutionLive();
       if (autoLiveRes.empty()) gameRes.erase(running->name);
     }
-    if (autoTest && !autoWaiting && running && !autoShots.empty() && nowMs() - autoRunStart >= autoShots.front() * 1000) {
+    if (autoTest && !autoWaiting && running && !autoAwaitingState && !autoShots.empty() && nowMs() - autoRunStart >= autoShots.front() * 1000) {  // (after the save state loads, when the run waits for it)
       char nm[48]; snprintf(nm, sizeof nm, "test-run%d-%03ds", autoRunBase + autoRun, (int)autoShots.front());
       captureName = nm; captureRequested = true; autoShots.erase(autoShots.begin());
     }
@@ -4550,7 +4541,6 @@ int main(int argc, char** argv) {
             }
           }
         }
-#ifdef SW2_VK
         if (autoMeasureHandoff) {
           const auto handoff = vkp::handoffStats();
           record("autotest: handoff copies %llu, MiB %.1f, uploads %llu, submit CPU %.2f ms, fence waits %u (%.2f ms), map %.2f ms, GL upload CPU %.2f ms (max %.3f ms)",
@@ -4559,12 +4549,13 @@ int main(int argc, char** argv) {
                  vkp::slotWaits(), handoff.waitsNs / 1e6, handoff.mapNs / 1e6,
                  handoff.uploadNs / 1e6, handoff.maxUploadNs / 1e6);
         }
-#endif
       }
       record("autotest: run %d done", autoRun);
       if (sw2ax_event_sources && (!&sw2_trace_ee_events || sw2_trace_ee_events)) { char es[900]; sw2ax_event_sources(es, sizeof es); record("%s", es); }
       if (&sw2_softprot_stats) record("softprot: %s, pages protected %llu, write-map hits %llu, DMA clears %llu, queued clears %llu", sw2_softprot ? "on" : "off", sw2_softprot_stats[0], sw2_softprot_stats[1], sw2_softprot_stats[2], sw2_softprot_stats[3]);
       if (autoShaderPrev >= 0) { shader = autoShaderPrev; autoShaderPrev = -1; }  // before quitGame saves anything
+      for (auto it = autoPicturePrev.rbegin(); it != autoPicturePrev.rend(); ++it) *it->first = it->second;
+      autoPicturePrev.clear();
       if (running) quitGame();
       autoRun++;
       if (const Json* rs = autoJson.get("restart")) if (rs->isBool() && rs->b) {
@@ -4854,9 +4845,7 @@ int main(int argc, char** argv) {
   gfx::imageDestroy(graphImage);
   gfx::pictureDestroy(picture);
   audio::shutdown();
-#ifdef SW2_VK
   vkp::shutdown();  // before EGL: the driver is shared with Zink
-#endif
   gfx::shutdown();
   record("exit");
   if (logFile) fclose(logFile);

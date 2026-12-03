@@ -41,6 +41,44 @@ index c85c73507e..51040c693a 100644
  	add_subdirectory(switch/app)
  endif()
  
+diff --git a/bin/resources/shaders/opengl/tfx_fs.glsl b/bin/resources/shaders/opengl/tfx_fs.glsl
+index aff0bb5458..67a99be2c1 100644
+--- a/bin/resources/shaders/opengl/tfx_fs.glsl
++++ b/bin/resources/shaders/opengl/tfx_fs.glsl
+@@ -947,7 +947,13 @@ vec4 ps_color()
+ 	// that. Hence floor the coordinate first, and divide rather than multiply by a reciprocal,
+ 	// which can land a hair under an integer where the divide is exact.
+ 	vec2 native_here = floor(gl_FragCoord.xy) / NativeTexelGrid.z;
+-	st += NativeTexelGrid.xy * (floor(native_here) - native_here);
++	vec2 to_native = floor(native_here) - native_here;
++	// SW2PS2 (Sharp 2D): .w set, each primitive's own step per native pixel, from the derivatives (per device pixel,
++	// times the scale), so a draw mixing 1:1 and stretched pieces samples each on the native grid.
++	if (NativeTexelGrid.w != 0.0f)
++		st += (dFdx(st) * to_native.x + dFdy(st) * to_native.y) * NativeTexelGrid.z;
++	else
++		st += NativeTexelGrid.xy * to_native;
+ #endif
+ 
+ #if !NEEDS_TEX
+diff --git a/bin/resources/shaders/vulkan/tfx.glsl b/bin/resources/shaders/vulkan/tfx.glsl
+index a090c1116f..4d7223f2ae 100644
+--- a/bin/resources/shaders/vulkan/tfx.glsl
++++ b/bin/resources/shaders/vulkan/tfx.glsl
+@@ -1453,7 +1453,13 @@ vec4 ps_color()
+ 	// that. Hence floor the coordinate first, and divide rather than multiply by a reciprocal,
+ 	// which can land a hair under an integer where the divide is exact.
+ 	vec2 native_here = floor(gl_FragCoord.xy) / NativeTexelGrid.z;
+-	st += NativeTexelGrid.xy * (floor(native_here) - native_here);
++	vec2 to_native = floor(native_here) - native_here;
++	// SW2PS2 (Sharp 2D): .w set, each primitive's own step per native pixel, from the derivatives (per device pixel,
++	// times the scale), so a draw mixing 1:1 and stretched pieces samples each on the native grid.
++	if (NativeTexelGrid.w != 0.0f)
++		st += (dFdx(st) * to_native.x + dFdy(st) * to_native.y) * NativeTexelGrid.z;
++	else
++		st += NativeTexelGrid.xy * to_native;
+ #endif
+ 
+ #if PS_SPRITE_EDGE_CLAMP
 diff --git a/cmake/BuildParameters.cmake b/cmake/BuildParameters.cmake
 index 0f5711345b..cbf1a434a3 100644
 --- a/cmake/BuildParameters.cmake
@@ -256,7 +294,7 @@ index b390dffb10..ac9f593c90 100644
  		bool CheckForWork();
  		/// Wait for work to be added to the queue
 diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
-index 24210fb067..d23a07267f 100644
+index 24210fb067..e0f8733266 100644
 --- a/pcsx2-libretro/Main.cpp
 +++ b/pcsx2-libretro/Main.cpp
 @@ -80,6 +80,14 @@
@@ -338,7 +376,27 @@ index 24210fb067..d23a07267f 100644
  		VMManager::Shutdown(false);
  	if (MTGS::IsOpen())
  	{
-@@ -1180,6 +1225,22 @@ static void ApplyCoreOptions(bool startup)
+@@ -988,6 +1033,11 @@ static struct retro_core_option_v2_definition kOptionDefinitions[] = {
+ 		nullptr, "video",
+ 		{{"Nearest", nullptr}, {"Bilinear (Forced)", nullptr}, {"Bilinear (PS2)", nullptr},
+ 			{"Bilinear (Forced excluding sprites)", nullptr}, {nullptr, nullptr}}, "Bilinear (PS2)"},
++	{"armsx2_sharp_sprites", "Sharp 2D", "Sharp 2D",
++		"Above 1x, 2D sprites drawn 1:1 from a plain texture (menu text, HUDs) are sampled without filtering, "
++		"so they do not pick up thin lines from their neighbours in the texture.",
++		nullptr, "video",
++		{{"disabled", nullptr}, {"enabled", nullptr}, {nullptr, nullptr}}, "disabled"},
+ 	{"armsx2_anisotropic_filtering", "Anisotropic Filtering", "Anisotropic Filtering",
+ 		"Sharpens textures viewed at an angle. Cheap on the GPU, but can cause artifacts in games that "
+ 		"rely on point sampling.",
+@@ -1070,6 +1120,7 @@ static struct retro_variable kCoreVariables[] = {
+ 	{"armsx2_mipmapping", "Hardware mipmapping; enabled|disabled"},
+ 	{"armsx2_fxaa", "FXAA; disabled|enabled"},
+ 	{"armsx2_texture_filtering", "Texture filtering; Bilinear (PS2)|Nearest|Bilinear (Forced)|Bilinear (Forced excluding sprites)"},
++	{"armsx2_sharp_sprites", "Sharp 2D; disabled|enabled"},
+ 	{"armsx2_anisotropic_filtering", "Anisotropic filtering; 0|2|4|8|16"},
+ 	{"armsx2_sw_threads", "Software renderer threads; 2|0|1|3|4"},
+ 	{"armsx2_show_fps", "Show FPS on screen; disabled|enabled"},
+@@ -1180,6 +1231,22 @@ static void ApplyCoreOptions(bool startup)
  		if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
  			s_base_settings->SetBoolValue("EmuCore", "EnableFastBoot", !std::strcmp(var.value, "enabled"));
  
@@ -361,7 +419,18 @@ index 24210fb067..d23a07267f 100644
  		var = {"armsx2_widescreen_patches", nullptr};
  		if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
  			s_base_settings->SetBoolValue("EmuCore", "EnableWideScreenPatches", !std::strcmp(var.value, "enabled"));
-@@ -1330,7 +1391,8 @@ static void ApplyCoreOptions(bool startup)
+@@ -1314,6 +1381,10 @@ static void ApplyCoreOptions(bool startup)
+ 			}
+ 		}
+ 
++		var = {"armsx2_sharp_sprites", nullptr};
++		if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
++			s_base_settings->SetBoolValue("EmuCore/GS", "SharpSprites", !std::strcmp(var.value, "enabled"));
++
+ 		var = {"armsx2_anisotropic_filtering", nullptr};
+ 		if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+ 			s_base_settings->SetIntValue("EmuCore/GS", "MaxAnisotropy", std::clamp(atoi(var.value), 0, 16));
+@@ -1330,7 +1401,8 @@ static void ApplyCoreOptions(bool startup)
  				{"Accurate", GSHardwareDownloadMode::Enabled},
  				{"Disable Readbacks", GSHardwareDownloadMode::NoReadbacks},
  				{"Unsynchronized", GSHardwareDownloadMode::Unsynchronized},
@@ -371,7 +440,7 @@ index 24210fb067..d23a07267f 100644
  			for (const auto& [name, value] : kModes)
  			{
  				if (!std::strcmp(var.value, name))
-@@ -1880,6 +1942,9 @@ RETRO_API bool retro_load_game(const struct retro_game_info* game)
+@@ -1880,6 +1952,9 @@ RETRO_API bool retro_load_game(const struct retro_game_info* game)
  
  	LibretroCore::s_hw_render_gl = false;
  	LibretroCore::s_hw_render_vulkan = false;
@@ -381,7 +450,7 @@ index 24210fb067..d23a07267f 100644
  
  #ifdef ENABLE_OPENGL
  	const auto request_gl = [&]() -> bool {
-@@ -2101,13 +2166,18 @@ RETRO_API void retro_unload_game(void)
+@@ -2101,13 +2176,18 @@ RETRO_API void retro_unload_game(void)
  #ifdef ENABLE_OPENGL
  	GLLibretro::AbortPacing(); // same, for the GL handoff
  #endif
@@ -400,7 +469,7 @@ index 24210fb067..d23a07267f 100644
  	s_base_settings.reset();
  	s_secrets_settings.reset();
  	LibretroCore::s_content_path.clear();
-@@ -2119,9 +2189,11 @@ RETRO_API void retro_unload_game(void)
+@@ -2119,9 +2199,11 @@ RETRO_API void retro_unload_game(void)
  	VKLibretro::Active = false;
  #endif
  #ifdef ENABLE_OPENGL
@@ -412,7 +481,7 @@ index 24210fb067..d23a07267f 100644
  	LibretroCore::s_context_ready.store(false, std::memory_order_release);
  	LibretroCore::s_cpu_thread_initialized.store(false, std::memory_order_release);
  }
-@@ -2134,11 +2206,31 @@ RETRO_API void retro_run(void)
+@@ -2134,11 +2216,31 @@ RETRO_API void retro_run(void)
  	if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &options_updated) && options_updated)
  		ApplyCoreOptions(false);
  
@@ -446,7 +515,7 @@ index 24210fb067..d23a07267f 100644
  		{
  			static constexpr struct
  			{
-@@ -2163,17 +2255,17 @@ RETRO_API void retro_run(void)
+@@ -2163,17 +2265,17 @@ RETRO_API void retro_run(void)
  				{RETRO_DEVICE_ID_JOYPAD_R3, PadDualshock2::Inputs::PAD_R3},
  			};
  			for (const auto& m : bmap)
@@ -492,10 +561,20 @@ index 58cef9de0d..683d07b404 100644
  	IopThread/IopBridge.h
  	IopThread/IopPlacement.h
 diff --git a/pcsx2/Config.h b/pcsx2/Config.h
-index 2cb9926070..97b2fc4a18 100644
+index 2cb9926070..f8e93c3ca4 100644
 --- a/pcsx2/Config.h
 +++ b/pcsx2/Config.h
-@@ -1438,7 +1438,10 @@ struct Pcsx2Config
+@@ -982,6 +982,9 @@ struct Pcsx2Config
+ 					// where every pass boundary is a full tile load and store. Hot-
+ 					// appliable: turning it off just stops deferring.
+ 					CoalesceRenderPasses : 1,
++					// SW2PS2: above 1x, 2D sprites drawn 1:1 from a plain texture (menu text, HUDs) are
++					// sampled without filtering, so they do not pick up the edges of their neighbours.
++					SharpSprites : 1,
+ 					ManualUserHacks : 1,
+ 					UserHacks_AlignSpriteX : 1,
+ 					UserHacks_CPUFBConversion : 1,
+@@ -1438,7 +1441,10 @@ struct Pcsx2Config
  			// Let the governor lower the EE cycle rate below EECycleRate, by up to two
  			// steps, when the host cannot hold the frame deadline. Never above it, and
  			// never written back — EECycleRate stays the player's baseline.
@@ -766,6 +845,117 @@ index 7340c3205b..bf28a8bee2 100644
  			s_last_draw_rect = draw_rect;
  
  			// MetalFX spatial upscale runs before CAS/present, and only when actually upscaling
+diff --git a/pcsx2/GS/Renderers/HW/GSRendererHW.cpp b/pcsx2/GS/Renderers/HW/GSRendererHW.cpp
+index 0b6dd32534..41e6aa3e86 100644
+--- a/pcsx2/GS/Renderers/HW/GSRendererHW.cpp
++++ b/pcsx2/GS/Renderers/HW/GSRendererHW.cpp
+@@ -3262,8 +3262,9 @@ void GSRendererHW::CorrectSpriteCoverageForUpscale(GSTextureCache::Target* rt)
+ 	// Nor the quad a texture or channel shuffle rebuilt in place of the game's sprites: it is on
+ 	// whole native pixels and whole texels already, and RoundSprite would still resample its UV
+ 	// under a bilinear sampler. When the correction ran before the rebuilds it never saw them.
++	// Nor a Sharp 2D draw (SW2PS2): it samples where the native pixels sampled, which these corrections would move.
+ 	if (!CanUpscale() || m_vt.m_primclass != GS_SPRITE_CLASS || !rt || rt->GetScale() <= 1.0f || m_texture_shuffle ||
+-		m_channel_shuffle_rebuilt_quad)
++		m_channel_shuffle_rebuilt_quad || m_sharp_native)
+ 		return;
+ 
+ 	// Every pass below reads the first sprite, and the rebuilds upstream set the count themselves.
+@@ -9890,6 +9891,14 @@ __ri void GSRendererHW::EmulateTextureSampler(const GSTextureCache::Target* rt,
+ 		// site cannot see, because the vertex transform is chosen later. DetermineVSConfig takes
+ 		// the bit away again if the mapping is not n * scale + 0.5, and counts the draw if it is.
+ 	}
++
++	// SW2PS2 (Sharp 2D, see DrawPrims): the native texel grid for any flat 2D draw, under any filter, with each
++	// primitive's own step (.w set: the shader takes it from its derivatives). The same last gate applies.
++	if (m_sharp_native)
++	{
++		m_conf.ps.native_texel_grid = 1;
++		m_conf.cb_ps.NativeTexelGrid = GSVector4(0.0f, 0.0f, scale_rt, 1.0f);
++	}
+ }
+ 
+ bool GSRendererHW::GetAgreedSpriteTexelSteps(GSNativeTexelStep& step_u, GSNativeTexelStep& step_v) const
+@@ -11102,6 +11111,67 @@ __ri void GSRendererHW::DrawPrims(GSTextureCache::Target* rt, GSTextureCache::Ta
+ 	// Last pass that moves a vertex: both rebuilds above have run, so nothing downstream can
+ 	// discard the correction by reading bounds taken before it.
+ 	m_sprite_edge_clamp = false;
++
++	// SW2PS2 (Sharp 2D): above 1x, 2D pieces drawn from a plain texture (menu text, HUDs, often packed side by side in
++	// one texture, such as a font) grow thin lines at their edges: the upscaled pixels near an edge sample past the
++	// texel the PS2 read there, into the neighbour, and filtering blends it in. The GS samples once per pixel, at the
++	// pixel's whole coordinate. So in these draws every device pixel samples where its native pixel sampled (the native
++	// texel grid, with each primitive's own step, from the shader's derivatives) and through the game's own filter: the
++	// picture is the PS2's, upscaled, and a gradient stays smooth. Flat 2D only (one depth for the whole draw, texel
++	// coordinates), and never a texture read from a render target: blur, bloom and other post-processing are untouched.
++	// A draw whose pieces are all 1:1 is also put on whole pixels, the coverage the GS gives it, its texture
++	// coordinates moved with it.
++	m_sharp_native = false;
++	m_sharp_rewritten = false;
++	if (GSConfig.SharpSprites && tex && !tex->m_target && !tex->m_from_target && PRIM->TME && PRIM->FST && m_vt.m_eq.z &&
++		(m_vt.m_primclass == GS_SPRITE_CLASS || m_vt.m_primclass == GS_TRIANGLE_CLASS) && GetUpscaleMultiplier() > 1.0f)
++	{
++		m_sharp_native = true;
++		GSVertex* v = m_vertex->buff;
++		const u32 nv = m_vertex->next;
++		const int ox = static_cast<int>(m_context->XYOFFSET.OFX), oy = static_cast<int>(m_context->XYOFFSET.OFY);
++		const auto du = [&](const GSVertex& p) { return static_cast<int>(p.U) - static_cast<int>(p.XYZ.X); };
++		const auto dv = [&](const GSVertex& p) { return static_cast<int>(p.V) - static_cast<int>(p.XYZ.Y); };
++		const auto same = [&](const GSVertex& a, const GSVertex& b) { return du(a) == du(b) && dv(a) == dv(b); };
++		bool fits = nv >= 2;
++		if (m_vt.m_primclass == GS_SPRITE_CLASS)
++		{
++			for (u32 i = 0; fits && i + 1 < nv; i += 2)
++				fits = same(v[i], v[i + 1]);
++		}
++		else
++		{
++			const u16* ix = m_index->buff;
++			fits = m_index->tail >= 3 && (m_index->tail % 3) == 0;
++			for (u32 i = 0; fits && i + 2 < m_index->tail; i += 3)
++				fits = ix[i] < nv && ix[i + 1] < nv && ix[i + 2] < nv && same(v[ix[i]], v[ix[i + 1]]) && same(v[ix[i]], v[ix[i + 2]]);
++		}
++		// (1/16 units: a whole pixel is 16)
++		const auto ceil16 = [](int x) { return (x >= 0 ? (x + 15) / 16 : -((-x) / 16)) * 16; };
++		const auto moved = [&](const GSVertex& p, int& x, int& y, int& u, int& t) {
++			x = ceil16(static_cast<int>(p.XYZ.X) - ox) + ox;
++			y = ceil16(static_cast<int>(p.XYZ.Y) - oy) + oy;
++			u = static_cast<int>(p.U) + (x - static_cast<int>(p.XYZ.X));
++			t = static_cast<int>(p.V) + (y - static_cast<int>(p.XYZ.Y));
++			return x >= 0 && y >= 0 && x <= 0xFFFF && y <= 0xFFFF && u >= 0 && t >= 0 && u <= 0x3FFF && t <= 0x3FFF;
++		};
++		int x, y, u, t;
++		for (u32 i = 0; fits && i < nv; i++)
++			fits = moved(v[i], x, y, u, t);
++		if (fits)
++		{
++			for (u32 i = 0; i < nv; i++)
++			{
++				moved(v[i], x, y, u, t);
++				v[i].XYZ.X = static_cast<u16>(x);
++				v[i].XYZ.Y = static_cast<u16>(y);
++				v[i].U = static_cast<u16>(u);
++				v[i].V = static_cast<u16>(t);
++			}
++			m_sharp_rewritten = true;
++		}
++	}
++
+ 	CorrectSpriteCoverageForUpscale(rt);
+ 
+ 	if (EmulateDATEEarlyFail(date_options, rt))
+diff --git a/pcsx2/GS/Renderers/HW/GSRendererHW.h b/pcsx2/GS/Renderers/HW/GSRendererHW.h
+index 433a59ac1c..469a057c8f 100644
+--- a/pcsx2/GS/Renderers/HW/GSRendererHW.h
++++ b/pcsx2/GS/Renderers/HW/GSRendererHW.h
+@@ -387,6 +387,8 @@ private:
+ 	// The pixel-grid snap moved a sprite in this draw and wrote every sprite's far-edge sample
+ 	// limit into its ST. Reset per draw in DrawPrims.
+ 	bool m_sprite_edge_clamp = false;
++	bool m_sharp_native = false;     // SW2PS2: Sharp 2D, this draw samples on the native texel grid
++	bool m_sharp_rewritten = false;  // SW2PS2: Sharp 2D put this draw on whole pixels
+ 	std::vector<GSVector2> m_sprite_edge_limits;
+ 
+ 	GSTextureCache::Target* m_last_rt;
 diff --git a/pcsx2/GS/Renderers/HW/GSRendererHWMultiISA.cpp b/pcsx2/GS/Renderers/HW/GSRendererHWMultiISA.cpp
 index 9b979e1e2c..c6d344fe4b 100644
 --- a/pcsx2/GS/Renderers/HW/GSRendererHWMultiISA.cpp
@@ -1725,7 +1915,7 @@ index 5bba9b2520..7d8f661dfb 100644
  		s_pacing = enabled;
  		if (!enabled)
 diff --git a/pcsx2/GameDatabase.cpp b/pcsx2/GameDatabase.cpp
-index 1bac5a4b58..4c7613d1fd 100644
+index 1bac5a4b58..6dd8dfc3ec 100644
 --- a/pcsx2/GameDatabase.cpp
 +++ b/pcsx2/GameDatabase.cpp
 @@ -889,6 +889,23 @@ bool GameDatabaseSchema::GameEntry::configMatchesHWFix(const Pcsx2Config::GSOpti
@@ -6698,7 +6888,7 @@ index 842ba4717c..e5aad14797 100644
  
  	UpdateActivePatches(reload_enabled_list, verbose, verbose_if_changed, false);
 diff --git a/pcsx2/Pcsx2Config.cpp b/pcsx2/Pcsx2Config.cpp
-index a58d80c321..9e2ca219d4 100644
+index a58d80c321..50db15df88 100644
 --- a/pcsx2/Pcsx2Config.cpp
 +++ b/pcsx2/Pcsx2Config.cpp
 @@ -436,6 +436,7 @@ void Pcsx2Config::SpeedhackOptions::LoadSave(SettingsWrapper& wrap)
@@ -6709,6 +6899,22 @@ index a58d80c321..9e2ca219d4 100644
  	SettingsWrapEntry(iopThreadLag);
  	SettingsWrapBitBool(DynamicEECycleRate);
  	SettingsWrapEntry(DynamicEECycleRateTrace);
+@@ -826,6 +827,7 @@ Pcsx2Config::GSOptions::GSOptions()
+ 	HWROVLogging = false;
+ 	HWROVBarriersVK = false;
+ 	CoalesceRenderPasses = false;
++	SharpSprites = false;
+ 
+ 	ManualUserHacks = false;
+ 	UserHacks_AlignSpriteX = false;
+@@ -1179,6 +1181,7 @@ void Pcsx2Config::GSOptions::LoadSave(SettingsWrapper& wrap)
+ 	SettingsWrapBitBool(HWROVLogging);
+ 	SettingsWrapBitBool(HWROVBarriersVK);
+ 	SettingsWrapBitBool(CoalesceRenderPasses);
++	SettingsWrapBitBool(SharpSprites);
+ 	SettingsWrapIntEnumEx(AccurateBlendingUnit, "accurate_blending_unit");
+ 	SettingsWrapIntEnumEx(TextureFiltering, "filter");
+ 	SettingsWrapIntEnumEx(TexturePreloading, "texture_preloading");
 diff --git a/pcsx2/PerformanceMetrics.cpp b/pcsx2/PerformanceMetrics.cpp
 index 600834c53c..e3d6b98292 100644
 --- a/pcsx2/PerformanceMetrics.cpp
@@ -6926,6 +7132,107 @@ index 3708b20a77..b98cf7bf4a 100644
  
  // breakpoint code shared between interpreter and recompiler
  int isMemcheckNeeded(u32 pc);
+diff --git a/pcsx2/SIO/Memcard/MemoryCardFile.cpp b/pcsx2/SIO/Memcard/MemoryCardFile.cpp
+index 3dc480eb0a..4a897a19f0 100644
+--- a/pcsx2/SIO/Memcard/MemoryCardFile.cpp
++++ b/pcsx2/SIO/Memcard/MemoryCardFile.cpp
+@@ -167,6 +167,11 @@ static bool IsConquestCard(std::FILE* fp)
+ 
+ // --------------------------------------------------------------------------------------
+ //  FileMemoryCard
++#ifdef __SWITCH__
++extern "C" int sw2_mcd_ram_copy; // 0: off (tests: "mcdRamCopy": false)
++#else
++static constexpr int sw2_mcd_ram_copy = 1;
++#endif
+ // --------------------------------------------------------------------------------------
+ // Provides thread-safe direct file IO mapping.
+ //
+@@ -184,6 +189,11 @@ protected:
+ 	// At m_chkaddr our checksum would land in that card's own pages.
+ 	bool m_overwrite[8] = {};
+ 	u32 m_chkaddr = 0;
++	// SW2PS2: a copy of each card in memory. Reads are served from it; writes go to it and, as before, to the file.
++	// On the Switch each card read was a synchronous SD card read on the IOP thread - ~250 a second, ~0.4 ms each,
++	// in Tekken Tag's fights, which poll the card - and the EE waited for the IOP through every one. Empty: no copy.
++	std::vector<u8> m_ram[8];
++	bool RamCopy(uint slot, u32 adr, size_t size) const { return !m_ram[slot].empty() && static_cast<u64>(adr) + size <= m_ram[slot].size(); }
+ 
+ public:
+ 	FileMemoryCard();
+@@ -360,6 +370,19 @@ void FileMemoryCard::Open()
+ 				if (read_result == 0)
+ 					Host::ReportErrorAsync("Memory Card Read Failed", "Error reading memory card.");
+ 			}
++
++			m_ram[slot].clear();
++			if (sw2_mcd_ram_copy && m_fileSize[slot] > 0 && m_fileSize[slot] <= (256 << 20))
++			{
++				m_ram[slot].resize(static_cast<size_t>(m_fileSize[slot]));
++				if (FileSystem::FSeek64(m_file[slot], 0, SEEK_SET) != 0 ||
++					std::fread(m_ram[slot].data(), m_ram[slot].size(), 1, m_file[slot]) != 1)
++				{
++					Console.Warning("McdSlot %d: could not read the card into memory; reading it from the file", slot);
++					m_ram[slot].clear();
++					m_ram[slot].shrink_to_fit();
++				}
++			}
+ 		}
+ 	}
+ }
+@@ -398,6 +421,8 @@ void FileMemoryCard::Close()
+ 
+ 		std::fclose(m_file[slot]);
+ 		m_file[slot] = nullptr;
++		m_ram[slot].clear();
++		m_ram[slot].shrink_to_fit();
+ 
+ 		if (m_filenames[slot].ends_with(".bin") || m_filenames[slot].ends_with(".mc2"))
+ 		{
+@@ -474,6 +499,11 @@ s32 FileMemoryCard::Read(uint slot, u8* dest, u32 adr, int size)
+ 		memset(dest, 0, size);
+ 		return 1;
+ 	}
++	if (size > 0 && RamCopy(slot, adr, static_cast<size_t>(size)))
++	{
++		std::memcpy(dest, m_ram[slot].data() + adr, static_cast<size_t>(size));
++		return 1;
++	}
+ 	if (!Seek(mcfp, adr))
+ 		return 0;
+ 	return std::fread(dest, size, 1, mcfp) == 1;
+@@ -508,7 +538,9 @@ s32 FileMemoryCard::Save(uint slot, const u8* src, u32 adr, int size)
+ 		// possibly unrelated write had left in the buffer, then wrote the result to the card --
+ 		// corrupting a sector the console never asked to change. Refusing the write leaves the
+ 		// sector as it was, which the console can retry.
+-		if (std::fread(m_currentdata.data(), size, 1, mcfp) != 1)
++		if (RamCopy(slot, adr, static_cast<size_t>(size)))
++			std::memcpy(m_currentdata.data(), m_ram[slot].data() + adr, static_cast<size_t>(size));
++		else if (std::fread(m_currentdata.data(), size, 1, mcfp) != 1)
+ 		{
+ 			Host::ReportErrorAsync("Memory Card Read Failed", "Error reading memory card.");
+ 			return 0;
+@@ -544,6 +576,8 @@ s32 FileMemoryCard::Save(uint slot, const u8* src, u32 adr, int size)
+ 
+ 	if (std::fwrite(m_currentdata.data(), size, 1, mcfp) == 1)
+ 	{
++		if (RamCopy(slot, adr, static_cast<size_t>(size)))
++			std::memcpy(m_ram[slot].data() + adr, m_currentdata.data(), static_cast<size_t>(size));
+ 		// Get the sector out of the stdio buffer now. Nothing else in this path flushes, so
+ 		// the last write of a save sequence would otherwise sit in the buffer until the next
+ 		// card access or fclose. On a host that can kill the process while the VM is paused
+@@ -583,7 +617,10 @@ s32 FileMemoryCard::EraseBlock(uint slot, u32 adr)
+ 
+ 	u8 buf[MC2_ERASE_SIZE];
+ 	std::memset(buf, 0xff, sizeof(buf));
+-	return std::fwrite(buf, sizeof(buf), 1, mcfp) == 1;
++	const bool written = std::fwrite(buf, sizeof(buf), 1, mcfp) == 1;
++	if (written && RamCopy(slot, adr, sizeof(buf)))
++		std::memset(m_ram[slot].data() + adr, 0xff, sizeof(buf));
++	return written;
+ }
+ 
+ u64 FileMemoryCard::GetCRC(uint slot)
 diff --git a/pcsx2/SPR.cpp b/pcsx2/SPR.cpp
 index f45f096106..fc56aad0d0 100644
 --- a/pcsx2/SPR.cpp
@@ -7201,6 +7508,34 @@ index 4d5a8ab574..c541dc32c3 100644
  #else
  	return 0; // no capacity source: the cores cannot be told apart, so Threaded is not offered
  #endif
+diff --git a/pcsx2/VU0micro.cpp b/pcsx2/VU0micro.cpp
+index 1e2081d4cf..552be5431f 100644
+--- a/pcsx2/VU0micro.cpp
++++ b/pcsx2/VU0micro.cpp
+@@ -36,6 +36,9 @@ static __fi void vu0SetMicroFlags(u32* flags, u32 value)
+ #endif
+ }
+ 
++#ifdef __SWITCH__
++extern "C" int sw2_vu0_instant;
++#endif
+ void vu0ExecMicro(u32 addr) {
+ 	VUM_LOG("vu0ExecMicro %x", addr);
+ 
+@@ -67,4 +70,13 @@ void vu0ExecMicro(u32 addr) {
+ 	CpuVU0->SetStartPC(VU0.VI[REG_TPC].UL << 3);
+ 	_vuExecMicroDebug(VU0);
+ 	CpuVU0->ExecuteBlock(1);
++#ifdef __SWITCH__
++	// SW2PS2 "VU0 timing: Fast" (sw2_vu0_instant, set per game by the front end; 0 = Accurate): run the new program on
++	// for up to this many VU cycles now, instead of in the slices every later COP2 instruction's sync gives it (Tekken
++	// Tag: ~3 million VU0 dispatches a second, ~13% of the EE's time). A program that ends inside the cap is done before
++	// the EE goes on, so those syncs find VU0 idle. One still running after it (a long program, or one waiting on the
++	// EE) carries on as before. VU0's results are then ready early, never late.
++	if (sw2_vu0_instant > 0 && (VU0.VI[REG_VPU_STAT].UL & 0x1))
++		CpuVU0->Execute(static_cast<u32>(sw2_vu0_instant));
++#endif
+ }
 diff --git a/pcsx2/Vif1_Dma.cpp b/pcsx2/Vif1_Dma.cpp
 index c85af24247..402e6b2f3e 100644
 --- a/pcsx2/Vif1_Dma.cpp
@@ -7299,6 +7634,26 @@ index 885d69dbd2..03154a859e 100644
  		armAsm->Ldr(a64::x8, a64::MemOperand(RSCRATCHADDR, a64::x8, a64::LSL, 3));
  		armAsm->Add(a64::x0, a64::x8, a64::Operand(a64::w9, a64::UXTW));
  
+diff --git a/pcsx2/arm64/iCOP2-arm64.cpp b/pcsx2/arm64/iCOP2-arm64.cpp
+index 01b30f85cc..f056a6ba24 100644
+--- a/pcsx2/arm64/iCOP2-arm64.cpp
++++ b/pcsx2/arm64/iCOP2-arm64.cpp
+@@ -1388,9 +1388,15 @@ extern void _vu0WaitMicro();
+ // wrapper thinning only, no timing change.) Pinned by EeVu0SyncThin.*.
+ 
+ // Exact catch-up (interlocked COP2 ops) — vu0Sync minus the wrapper.
++#ifdef __SWITCH__
++extern u64 g_sw2_vu0_sync_exact; // SW2PS2 stats (EE thread)
++#endif
+ void vu0SyncThin()
+ {
+ 	const s32 runCycles = static_cast<s32>(static_cast<s64>(cpuRegs.cycle - VU0.cycle));
++#ifdef __SWITCH__
++	g_sw2_vu0_sync_exact++;
++#endif
+ 	if (runCycles >= 0)
+ 		CpuVU0->Execute(runCycles);
+ }
 diff --git a/pcsx2/arm64/iR5900-arm64.cpp b/pcsx2/arm64/iR5900-arm64.cpp
 index bcd5ff70f8..8d1d9c3fdf 100644
 --- a/pcsx2/arm64/iR5900-arm64.cpp
@@ -9021,152 +9376,3 @@ index 60eab3205d..c266b52755 100644
  	u32 GetGprInterp  (u32 reg_idx) const { return static_cast<u32>(GetGpr64Interp(reg_idx)); }
  	u32 GetGprJit     (u32 reg_idx) const { return static_cast<u32>(GetGpr64Jit(reg_idx)); }
  	u64 GetHi64Interp() const;
-diff --git a/pcsx2/SIO/Memcard/MemoryCardFile.cpp b/pcsx2/SIO/Memcard/MemoryCardFile.cpp
-index 3dc480eb0a..4a897a19f0 100644
---- a/pcsx2/SIO/Memcard/MemoryCardFile.cpp
-+++ b/pcsx2/SIO/Memcard/MemoryCardFile.cpp
-@@ -167,6 +167,11 @@ static bool IsConquestCard(std::FILE* fp)
- 
- // --------------------------------------------------------------------------------------
- //  FileMemoryCard
-+#ifdef __SWITCH__
-+extern "C" int sw2_mcd_ram_copy; // 0: off (tests: "mcdRamCopy": false)
-+#else
-+static constexpr int sw2_mcd_ram_copy = 1;
-+#endif
- // --------------------------------------------------------------------------------------
- // Provides thread-safe direct file IO mapping.
- //
-@@ -184,6 +189,11 @@ protected:
- 	// At m_chkaddr our checksum would land in that card's own pages.
- 	bool m_overwrite[8] = {};
- 	u32 m_chkaddr = 0;
-+	// SW2PS2: a copy of each card in memory. Reads are served from it; writes go to it and, as before, to the file.
-+	// On the Switch each card read was a synchronous SD card read on the IOP thread - ~250 a second, ~0.4 ms each,
-+	// in Tekken Tag's fights, which poll the card - and the EE waited for the IOP through every one. Empty: no copy.
-+	std::vector<u8> m_ram[8];
-+	bool RamCopy(uint slot, u32 adr, size_t size) const { return !m_ram[slot].empty() && static_cast<u64>(adr) + size <= m_ram[slot].size(); }
- 
- public:
- 	FileMemoryCard();
-@@ -360,6 +370,19 @@ void FileMemoryCard::Open()
- 				if (read_result == 0)
- 					Host::ReportErrorAsync("Memory Card Read Failed", "Error reading memory card.");
- 			}
-+
-+			m_ram[slot].clear();
-+			if (sw2_mcd_ram_copy && m_fileSize[slot] > 0 && m_fileSize[slot] <= (256 << 20))
-+			{
-+				m_ram[slot].resize(static_cast<size_t>(m_fileSize[slot]));
-+				if (FileSystem::FSeek64(m_file[slot], 0, SEEK_SET) != 0 ||
-+					std::fread(m_ram[slot].data(), m_ram[slot].size(), 1, m_file[slot]) != 1)
-+				{
-+					Console.Warning("McdSlot %d: could not read the card into memory; reading it from the file", slot);
-+					m_ram[slot].clear();
-+					m_ram[slot].shrink_to_fit();
-+				}
-+			}
- 		}
- 	}
- }
-@@ -398,6 +421,8 @@ void FileMemoryCard::Close()
- 
- 		std::fclose(m_file[slot]);
- 		m_file[slot] = nullptr;
-+		m_ram[slot].clear();
-+		m_ram[slot].shrink_to_fit();
- 
- 		if (m_filenames[slot].ends_with(".bin") || m_filenames[slot].ends_with(".mc2"))
- 		{
-@@ -474,6 +499,11 @@ s32 FileMemoryCard::Read(uint slot, u8* dest, u32 adr, int size)
- 		memset(dest, 0, size);
- 		return 1;
- 	}
-+	if (size > 0 && RamCopy(slot, adr, static_cast<size_t>(size)))
-+	{
-+		std::memcpy(dest, m_ram[slot].data() + adr, static_cast<size_t>(size));
-+		return 1;
-+	}
- 	if (!Seek(mcfp, adr))
- 		return 0;
- 	return std::fread(dest, size, 1, mcfp) == 1;
-@@ -508,7 +538,9 @@ s32 FileMemoryCard::Save(uint slot, const u8* src, u32 adr, int size)
- 		// possibly unrelated write had left in the buffer, then wrote the result to the card --
- 		// corrupting a sector the console never asked to change. Refusing the write leaves the
- 		// sector as it was, which the console can retry.
--		if (std::fread(m_currentdata.data(), size, 1, mcfp) != 1)
-+		if (RamCopy(slot, adr, static_cast<size_t>(size)))
-+			std::memcpy(m_currentdata.data(), m_ram[slot].data() + adr, static_cast<size_t>(size));
-+		else if (std::fread(m_currentdata.data(), size, 1, mcfp) != 1)
- 		{
- 			Host::ReportErrorAsync("Memory Card Read Failed", "Error reading memory card.");
- 			return 0;
-@@ -544,6 +576,8 @@ s32 FileMemoryCard::Save(uint slot, const u8* src, u32 adr, int size)
- 
- 	if (std::fwrite(m_currentdata.data(), size, 1, mcfp) == 1)
- 	{
-+		if (RamCopy(slot, adr, static_cast<size_t>(size)))
-+			std::memcpy(m_ram[slot].data() + adr, m_currentdata.data(), static_cast<size_t>(size));
- 		// Get the sector out of the stdio buffer now. Nothing else in this path flushes, so
- 		// the last write of a save sequence would otherwise sit in the buffer until the next
- 		// card access or fclose. On a host that can kill the process while the VM is paused
-@@ -583,7 +617,10 @@ s32 FileMemoryCard::EraseBlock(uint slot, u32 adr)
- 
- 	u8 buf[MC2_ERASE_SIZE];
- 	std::memset(buf, 0xff, sizeof(buf));
--	return std::fwrite(buf, sizeof(buf), 1, mcfp) == 1;
-+	const bool written = std::fwrite(buf, sizeof(buf), 1, mcfp) == 1;
-+	if (written && RamCopy(slot, adr, sizeof(buf)))
-+		std::memset(m_ram[slot].data() + adr, 0xff, sizeof(buf));
-+	return written;
- }
- 
- u64 FileMemoryCard::GetCRC(uint slot)
-diff --git a/pcsx2/arm64/iCOP2-arm64.cpp b/pcsx2/arm64/iCOP2-arm64.cpp
-index 01b30f85cc..f056a6ba24 100644
---- a/pcsx2/arm64/iCOP2-arm64.cpp
-+++ b/pcsx2/arm64/iCOP2-arm64.cpp
-@@ -1388,9 +1388,15 @@ extern void _vu0WaitMicro();
- // wrapper thinning only, no timing change.) Pinned by EeVu0SyncThin.*.
- 
- // Exact catch-up (interlocked COP2 ops) — vu0Sync minus the wrapper.
-+#ifdef __SWITCH__
-+extern u64 g_sw2_vu0_sync_exact; // SW2PS2 stats (EE thread)
-+#endif
- void vu0SyncThin()
- {
- 	const s32 runCycles = static_cast<s32>(static_cast<s64>(cpuRegs.cycle - VU0.cycle));
-+#ifdef __SWITCH__
-+	g_sw2_vu0_sync_exact++;
-+#endif
- 	if (runCycles >= 0)
- 		CpuVU0->Execute(runCycles);
- }
-diff --git a/pcsx2/VU0micro.cpp b/pcsx2/VU0micro.cpp
-index 1e2081d4cf..552be5431f 100644
---- a/pcsx2/VU0micro.cpp
-+++ b/pcsx2/VU0micro.cpp
-@@ -36,6 +36,9 @@ static __fi void vu0SetMicroFlags(u32* flags, u32 value)
- #endif
- }
- 
-+#ifdef __SWITCH__
-+extern "C" int sw2_vu0_instant;
-+#endif
- void vu0ExecMicro(u32 addr) {
- 	VUM_LOG("vu0ExecMicro %x", addr);
- 
-@@ -67,4 +70,13 @@ void vu0ExecMicro(u32 addr) {
- 	CpuVU0->SetStartPC(VU0.VI[REG_TPC].UL << 3);
- 	_vuExecMicroDebug(VU0);
- 	CpuVU0->ExecuteBlock(1);
-+#ifdef __SWITCH__
-+	// SW2PS2 "VU0 timing: Fast" (sw2_vu0_instant, set per game by the front end; 0 = Accurate): run the new program on
-+	// for up to this many VU cycles now, instead of in the slices every later COP2 instruction's sync gives it (Tekken
-+	// Tag: ~3 million VU0 dispatches a second, ~13% of the EE's time). A program that ends inside the cap is done before
-+	// the EE goes on, so those syncs find VU0 idle. One still running after it (a long program, or one waiting on the
-+	// EE) carries on as before. VU0's results are then ready early, never late.
-+	if (sw2_vu0_instant > 0 && (VU0.VI[REG_VPU_STAT].UL & 0x1))
-+		CpuVU0->Execute(static_cast<u32>(sw2_vu0_instant));
-+#endif
- }

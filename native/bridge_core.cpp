@@ -17,13 +17,12 @@
 #include "Host.h"
 #include "Patch.h"
 #include "VMManager.h"
-#ifdef SW2_VK
 #include "../source/vkpresent.h"
-// Vulkan display (ps2_set_vulkan): the core renders on a device made through its negotiation
-// interface and the front end presents its frames (source/vkpresent.cpp).
-static bool vkWanted, vkGranted;
+// The Vulkan display: the core renders on a device made through its negotiation interface and the
+// front end presents its frames (source/vkpresent.cpp). Vulkan is the only renderer: the OpenGL and
+// software ones were removed.
+static bool vkGranted;
 static const void* vkNegotiation;
-#endif
 
 static ps2_log_fn logFn;
 static std::string systemDir, saveDir;
@@ -31,8 +30,6 @@ static std::map<std::string, std::string> options;   // set by the front end
 static std::map<std::string, std::string> defaults;  // the core's own default for every option it declares
 static bool optionsDirty;
 static bool loaded;
-static enum retro_pixel_format pixFmt = RETRO_PIXEL_FORMAT_0RGB1555;
-static std::vector<uint32_t> frame;
 static int fw, fh, fpitch;
 static unsigned frameSerial;
 static std::vector<int16_t> audioBuf;
@@ -46,12 +43,8 @@ static bool setRumble(unsigned port, enum retro_rumble_effect effect, uint16_t s
   return true;
 }
 static std::string lastError;
-static uintptr_t (*glFramebuffer)(void);
-static void* (*glProc)(const char*);
 static struct retro_hw_render_callback hw;
-static bool hwActive, hwFrame;
-static uintptr_t hwGetFramebuffer(void) { return glFramebuffer ? glFramebuffer() : 0; }
-static retro_proc_address_t hwGetProc(const char* sym) { return glProc ? (retro_proc_address_t)glProc(sym) : NULL; }
+static bool hwActive;
 
 static void logLine(int level, const char* fmt, ...) {
   if (!logFn) return;
@@ -71,7 +64,7 @@ static bool environment(unsigned cmd, void* data) {
     case RETRO_ENVIRONMENT_GET_LOG_INTERFACE: ((struct retro_log_callback*)data)->log = coreLog; return true;
     case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY: *(const char**)data = systemDir.c_str(); return true;
     case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY: *(const char**)data = saveDir.c_str(); return true;
-    case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT: pixFmt = *(enum retro_pixel_format*)data; return true;
+    case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT: return true;  // (frames come through Vulkan)
     case RETRO_ENVIRONMENT_GET_VARIABLE: {
       struct retro_variable* v = (struct retro_variable*)data;
       auto it = options.find(v->key ? v->key : "");
@@ -107,67 +100,24 @@ static bool environment(unsigned cmd, void* data) {
     case RETRO_ENVIRONMENT_GET_MESSAGE_INTERFACE_VERSION: *(unsigned*)data = 1; return true;
     case RETRO_ENVIRONMENT_SET_HW_RENDER: {
       struct retro_hw_render_callback* cb = (struct retro_hw_render_callback*)data;
-#ifdef SW2_VK
-      if (cb->context_type == RETRO_HW_CONTEXT_VULKAN) {
-        if (!vkWanted) { logLine(1, "bridge: Vulkan context refused (OpenGL display)"); return false; }
-        hw = *cb; hwActive = true; vkGranted = true;
-        logLine(1, "bridge: Vulkan %u.%u context accepted", cb->version_major, cb->version_minor);
-        return true;
-      }
-      if (vkWanted) { logLine(1, "bridge: hardware context type %d refused (Vulkan display)", (int)cb->context_type); return false; }
-#endif
-#ifdef SW2_GL_DESKTOP
-      // Desktop OpenGL build: the front end's contexts are desktop GL 4.6 core (Mesa/zink).
-      bool gles = cb->context_type == RETRO_HW_CONTEXT_OPENGL_CORE && (cb->version_major < 4 || (cb->version_major == 4 && cb->version_minor <= 6));
-#else
-      bool gles = cb->context_type == RETRO_HW_CONTEXT_OPENGLES_VERSION || cb->context_type == RETRO_HW_CONTEXT_OPENGLES3;
-#endif
-      if (!gles || !glFramebuffer) { logLine(1, "bridge: hardware context type %d refused", (int)cb->context_type); return false; }
-      cb->get_current_framebuffer = hwGetFramebuffer; cb->get_proc_address = hwGetProc;
-      hw = *cb; hwActive = true;
-      logLine(1, "bridge: OpenGL (type %d) %u.%u context accepted (depth %d, stencil %d, bottom-left %d)", (int)cb->context_type, cb->version_major, cb->version_minor, (int)cb->depth, (int)cb->stencil, (int)cb->bottom_left_origin);
+      if (cb->context_type != RETRO_HW_CONTEXT_VULKAN) { logLine(1, "bridge: hardware context type %d refused (Vulkan only)", (int)cb->context_type); return false; }
+      hw = *cb; hwActive = true; vkGranted = true;
+      logLine(1, "bridge: Vulkan %u.%u context accepted", cb->version_major, cb->version_minor);
       return true;
     }
     case RETRO_ENVIRONMENT_SET_HW_SHARED_CONTEXT: return true;
-#ifdef SW2_VK
-    case RETRO_ENVIRONMENT_SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE: vkNegotiation = data; return vkWanted;
+    case RETRO_ENVIRONMENT_SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE: vkNegotiation = data; return true;
     case RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE: *(const void**)data = vkp::hwInterface(); return vkp::hwInterface() != nullptr;
-#endif
-#ifdef SW2_VK
-    case RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER:
-      if (vkWanted) { *(enum retro_hw_context_type*)data = RETRO_HW_CONTEXT_VULKAN; return true; }
-      *(enum retro_hw_context_type*)data = glFramebuffer ? RETRO_HW_CONTEXT_OPENGLES_VERSION : RETRO_HW_CONTEXT_NONE; return true;
-#elif defined(SW2_GL_DESKTOP)
-    case RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER: *(enum retro_hw_context_type*)data = glFramebuffer ? RETRO_HW_CONTEXT_OPENGL_CORE : RETRO_HW_CONTEXT_NONE; return true;
-#else
-    case RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER: *(enum retro_hw_context_type*)data = glFramebuffer ? RETRO_HW_CONTEXT_OPENGLES_VERSION : RETRO_HW_CONTEXT_NONE; return true;
-#endif
+    case RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER: *(enum retro_hw_context_type*)data = RETRO_HW_CONTEXT_VULKAN; return true;
     default: return false;
   }
 }
 
-static void videoRefresh(const void* data, unsigned w, unsigned h, size_t pitch) {
-  if (!data || !w || !h) return;
-  if (data == RETRO_HW_FRAME_BUFFER_VALID) {
-#ifdef SW2_VK
-    if (vkGranted) vkp::setFrameSize(w, h);
-#endif
-    fw = w; fh = h; fpitch = w; hwFrame = true; frameSerial++; return;
-  }
-  hwFrame = false;
-  if ((int)w != fw || (int)h != fh || frame.size() != (size_t)w * h) { fw = w; fh = h; fpitch = w; frame.assign((size_t)w * h, 0xff000000u); }
-  if (pixFmt == RETRO_PIXEL_FORMAT_XRGB8888) {
-    for (unsigned y = 0; y < h; y++) {
-      const uint32_t* s = (const uint32_t*)((const uint8_t*)data + y * pitch); uint32_t* d = &frame[(size_t)y * w];
-      for (unsigned x = 0; x < w; x++) { uint32_t p = s[x]; d[x] = 0xff000000u | ((p & 0xff) << 16) | (p & 0xff00) | ((p >> 16) & 0xff); }  // BGRX -> RGBA bytes
-    }
-  } else {  // RGB565
-    for (unsigned y = 0; y < h; y++) {
-      const uint16_t* s = (const uint16_t*)((const uint8_t*)data + y * pitch); uint32_t* d = &frame[(size_t)y * w];
-      for (unsigned x = 0; x < w; x++) { uint32_t p = s[x], r = (p >> 11) & 31, g = (p >> 5) & 63, b = p & 31; d[x] = 0xff000000u | ((b << 3 | b >> 2) << 16) | ((g << 2 | g >> 4) << 8) | (r << 3 | r >> 2); }
-    }
-  }
-  frameSerial++;
+static void videoRefresh(const void* data, unsigned w, unsigned h, size_t) {
+  // Only the Vulkan renderer's frames (RETRO_HW_FRAME_BUFFER_VALID): load refuses a core not rendering with Vulkan.
+  if (data != RETRO_HW_FRAME_BUFFER_VALID || !w || !h) return;
+  if (vkGranted) vkp::setFrameSize(w, h);
+  fw = w; fh = h; fpitch = w; frameSerial++;
 }
 static void audioSample(int16_t l, int16_t r) { audioBuf.push_back(l); audioBuf.push_back(r); }
 static size_t audioBatch(const int16_t* d, size_t frames) { audioBuf.insert(audioBuf.end(), d, d + frames * 2); return frames; }
@@ -191,12 +141,7 @@ void ps2_init(const char* sys, const char* save, ps2_log_fn log) {
   retro_set_environment(environment); retro_set_video_refresh(videoRefresh); retro_set_audio_sample(audioSample);
   retro_set_audio_sample_batch(audioBatch); retro_set_input_poll(inputPoll); retro_set_input_state(inputState);
 }
-void ps2_set_gl(uintptr_t (*framebuffer)(void), void* (*proc)(const char*)) { glFramebuffer = framebuffer; glProc = proc; }
-int ps2_video_is_gpu(void) { return hwFrame; }
-#ifdef SW2_VK
-void ps2_set_vulkan(int on) { vkWanted = on != 0; }
 int ps2_vulkan_active(void) { return vkGranted; }
-#endif
 void ps2_set_option(const char* key, const char* value) {
 #ifdef SW2_ARMSX2
   // The front end's option names and values ("pcsx2_*", from the earlier core), as the core's (it ignores the others).
@@ -243,10 +188,8 @@ const char* ps2_load_begin(const char* path) {
   static std::string sw2Image; sw2Image = sw2CueTarget(path); if (path) path = sw2Image.c_str();
 #endif
   if (loaded) ps2_unload();
-  hwActive = false; hwFrame = false;
-#ifdef SW2_VK
+  hwActive = false;
   vkGranted = false; vkNegotiation = nullptr;
-#endif
   ps2_set_option("armsx2_cheats", "enabled");
   logLine(1, "bridge: retro_init");
   retro_init();
@@ -262,8 +205,11 @@ const char* ps2_load_begin(const char* path) {
   return NULL;
 }
 const char* ps2_load_finish(void) {
-#ifdef SW2_VK
-  if (vkGranted) {
+  if (!vkGranted) {  // the core did not ask for a Vulkan context: it would run with nothing to show
+    logLine(1, "bridge: the core did not ask for Vulkan");
+    lastError = "The Vulkan display could not start: the core did not ask for it."; return lastError.c_str();  // (the caller unloads)
+  }
+  {
     std::string err;
     if (!vkp::begin(vkNegotiation, err)) {
       logLine(1, "bridge: Vulkan display failed: %s", err.c_str());
@@ -271,20 +217,16 @@ const char* ps2_load_finish(void) {
       lastError = "The Vulkan display could not start: " + err; return lastError.c_str();
     }
   }
-#endif
   if (hwActive && hw.context_reset) { logLine(1, "bridge: context_reset"); hw.context_reset(); logLine(1, "bridge: context_reset done"); }
   return NULL;
 }
-// The game is unloaded with the GL context still current, which closes the
-// core's renderer; context_destroy is not called: it is for a context lost
-// while a game keeps running, and it saves the renderer's state to restore on
-// the next context_reset, which would then be applied to the next game.
+// context_destroy is not called on unload: it is for a context lost while a game
+// keeps running, and it saves the renderer's state to restore on the next
+// context_reset, which would then be applied to the next game.
 void ps2_unload(void) {
   if (!loaded) return;
   retro_unload_game(); retro_deinit(); loaded = false; hwActive = false;
-#ifdef SW2_VK
   if (vkGranted) { vkp::end(); vkGranted = false; }
-#endif
 #ifdef SW2_ARMSX2
   sw2ax_after_unload();
 #endif
@@ -299,7 +241,7 @@ void ps2_run(const ps2_pad* players) {  // 4 pads, players 1-4
   for (int i = 0; i < 4; i++) pads[i] = players[i];
   retro_run();
 }
-const uint32_t* ps2_video(void) { return frame.empty() ? NULL : frame.data(); }
+const uint32_t* ps2_video(void) { return NULL; }  // (frames come through Vulkan: vkpresent)
 int ps2_video_width(void) { return fw; }
 int ps2_video_height(void) { return fh; }
 int ps2_video_pitch(void) { return fpitch; }
