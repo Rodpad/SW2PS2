@@ -50,6 +50,9 @@ bool ps2core_vulkan();                // the loaded game shows through the Vulka
 #endif
 bool ps2core_is_gpu();                 // the last frame is in the GPU target (video() is stale)
 double ps2core_fps();                  // 59.94 (NTSC) or 50 (PAL) for the loaded game
+bool ps2core_load_async(int priority);            // load() on a second thread (false: not started; load as usual)
+bool ps2core_load_ready();             // that load's first part is done (ps2core_load_poll then finishes it)
+bool ps2core_load_poll(const char** error);  // true once that is done (error: NULL, or why it failed: then unload())
 bool ps2core_find_bios(const char* dir, char* path, int size);  // a BIOS file (4-8 MB) in dir or its subfolders: its full path
 
 // Cheats for the current disc revision. Returns the matching custom PNACH path,

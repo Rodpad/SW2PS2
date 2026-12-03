@@ -29,7 +29,24 @@ out vec4 fragColor;
 
 vec3 fetch(ivec2 i) { i = clamp(i, ivec2(0), ivec2(src) - 1); return texelFetch(tex, ivec2(srcOff) + i, 0).rgb; }
 vec3 fetchAt(vec2 p) { return fetch(ivec2(floor(p))); }
-vec3 lin(vec2 p) { p = clamp(p, vec2(0.5), src - 0.5); return texture(tex, (srcOff + p) / texSize).rgb; }
+vec3 lin1(vec2 p) { p = clamp(p, vec2(0.5), src - 0.5); return texture(tex, (srcOff + p) / texSize).rgb; }
+// Downscaling (a picture rendered above the screen's resolution, 3x and 4x): one bilinear read would skip
+// source pixels and leave jagged edges, so the reads are spread across the screen pixel's whole footprint
+// (k source pixels) and averaged, keeping all of the supersampling. At or below the screen's size: one read.
+vec3 linH(vec2 p) {  // across the footprint horizontally
+  float k = src.x / size.x;
+  if (k <= 1.0) return lin1(p);
+  int n = int(min(ceil(k), 4.0)); vec3 s = vec3(0.0);
+  for (int i = 0; i < n; i++) s += lin1(p + vec2(((float(i) + 0.5) / float(n) - 0.5) * k, 0.0));
+  return s / float(n);
+}
+vec3 lin(vec2 p) {
+  float k = src.y / size.y;
+  if (k <= 1.0) return linH(p);
+  int n = int(min(ceil(k), 4.0)); vec3 s = vec3(0.0);
+  for (int j = 0; j < n; j++) s += linH(p + vec2(0.0, ((float(j) + 0.5) / float(n) - 0.5) * k));
+  return s / float(n);
+}
 float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
 // Console lines: CRT shaders draw their scanlines on the lines the PS2 sent (448 or so), not on the rows of a
 // picture rendered at 2x or 4x, so every internal resolution gets the same scanlines and only the detail within
@@ -42,11 +59,23 @@ float consoleLines() { return src.y / upY(); }
 // picture of the same average brightness, as fine lines look from a distance; mask and glow stay.
 // SD pictures have 2 rows or more per line (448 lines: 2.4; PAL snapped to 2.0).
 float scanlines() { return smoothstep(1.7, 1.95, size.y / consoleLines()); }
-// The colour of console line `line` at source column i: the middle of its rows (exact at 1x).
+// The colour of console line `line` at source column i: all of its rows averaged (one row at 1x; at 3x and 4x
+// every row, so the supersampled detail is kept, not one row of it).
 vec3 fetchLine(int i, float line) {
-  float y = clamp((floor(line) + 0.5) * upY(), 0.5, src.y - 0.5);
-  float x = float(clamp(i, 0, int(src.x) - 1)) + 0.5;
-  return texture(tex, (srcOff + vec2(x, y)) / texSize).rgb;
+  float u = upY(), x = float(clamp(i, 0, int(src.x) - 1)) + 0.5;
+  int n = int(clamp(floor(u + 0.5), 1.0, 4.0)); vec3 s = vec3(0.0);
+  for (int j = 0; j < n; j++) {
+    float y = clamp((floor(line) + (float(j) + 0.5) / float(n)) * u, 0.5, src.y - 0.5);
+    s += texture(tex, (srcOff + vec2(x, y)) / texSize).rgb;
+  }
+  return s / float(n);
+}
+// The picture one console line high, centred at `line` (in console lines; a line's middle is at +0.5): its rows
+// averaged, each across the screen pixel's horizontal footprint. At 1x the same as lin() at the line's middle.
+vec3 linLine(float x, float line) {
+  float u = upY(); int n = int(clamp(floor(u + 0.5), 1.0, 4.0)); vec3 s = vec3(0.0);
+  for (int j = 0; j < n; j++) s += linH(vec2(x, (line + (float(j) + 0.5) / float(n) - 0.5) * u));
+  return s / float(n);
 }
 // NES-pixel helpers (the picture's own grid, independent of the NTSC signal):
 // fetchNes = exact NES colour (for edge tests); srcAt = the current source's

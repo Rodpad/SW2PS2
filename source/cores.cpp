@@ -2,6 +2,8 @@
 #include "core.h"
 
 #include <algorithm>
+#include <atomic>
+#include <switch.h>
 #include <dirent.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -109,6 +111,32 @@ static const char* load() {
   const char* e = ps2_load(core_rom_name && core_rom_name[0] ? core_rom_name : NULL);
   outFrames = 0; rsPos = 0; memset(hist, 0, sizeof hist);
   return e;
+}
+// Loading on a second thread, the front end drawing meanwhile: ps2core_load_async starts it (false: load as
+// usual), ps2core_load_poll says when it is done and finishes it (the display: here, on the main thread).
+static Thread loadThread;
+static std::atomic<int> loadStage{0};  // 0 idle, 1 loading, 2 the first part done
+static const char* asyncError;
+static void loadMain(void*) {
+  asyncError = ps2_load_begin(core_rom_name && core_rom_name[0] ? core_rom_name : NULL);
+  loadStage.store(2, std::memory_order_release);
+}
+bool ps2core_load_async(int priority) {  // (this thread's: the core's threads, started from it, take it on)
+  if (ps2_loaded() || loadStage.load()) return false;
+  if (R_FAILED(threadCreate(&loadThread, loadMain, nullptr, nullptr, 0x200000, priority, -2))) return false;
+  loadStage = 1;
+  if (R_FAILED(threadStart(&loadThread))) { threadClose(&loadThread); loadStage = 0; return false; }
+  return true;
+}
+bool ps2core_load_ready() { return loadStage.load(std::memory_order_acquire) == 2; }
+bool ps2core_load_poll(const char** error) {
+  if (loadStage.load(std::memory_order_acquire) != 2) return false;
+  threadWaitForExit(&loadThread); threadClose(&loadThread); loadStage = 0;
+  const char* e = asyncError;
+  if (!e) { InCore in; e = ps2_load_finish(); }
+  outFrames = 0; rsPos = 0; memset(hist, 0, sizeof hist);
+  *error = e;
+  return true;
 }
 static void unload() { { InCore in; ps2_unload(); } gfx::coreDestroy(); gpuOn = false; ps2_set_gl(NULL, NULL); }
 static void noop() {}

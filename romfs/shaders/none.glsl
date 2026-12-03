@@ -2,6 +2,7 @@
 // With an NTSC signal (3 columns per pixel) columns are blended horizontally.
 vec3 shade(vec2 f, vec2 pw) {
   vec2 p = f * src;
+  if (src.y > size.y) return lin(p);  // rendered above the screen's rows (3x, 4x): averaged, not skipped
   if (src.x > 600.0) return lin(vec2(p.x, floor(p.y) + 0.5));
   return fetchAt(p);
 }

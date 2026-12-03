@@ -110,6 +110,7 @@ extern "C" float sw2ax_speed() { return PerformanceMetrics::GetSpeed(); }  // % 
 extern "C" float sw2ax_ee_usage() { return PerformanceMetrics::GetCPUThreadUsage(); }
 extern "C" float sw2ax_vu_usage() { return PerformanceMetrics::GetVUThreadUsage(); }
 extern "C" float sw2ax_gs_usage() { return PerformanceMetrics::GetGSThreadUsage(); }
+extern "C" float sw2ax_gpu_ms() { return PerformanceMetrics::GetGPUAverageTime(); }  // the GS renderer's GPU time a frame (timestamps)
 #endif
 
 #ifdef SW2_ARMSX2

@@ -56,10 +56,11 @@ folders can be changed in Settings -> App. The app keeps its own files in `/swit
 
 ### In-game menu
 Opened with L + R + L3 + R3 (SL + SR + stick press on a single Joy-Con), in tabs:
-- **Game:** resume, save and load state (several slots, with optional auto-load when a game
-  starts), save screenshot, cheats, reset, quit.
+- **Game:** resume, save and load state (several slots), save screenshot, cheats, reset, quit. Quitting
+  makes a Quick-resume save, which can load by itself the next time the game starts.
 - **Emulation**, applied straight away: PS2 CPU speed and cycle skip, GPU readbacks
-  (Accurate / Fast), VU0 timing (Fast / Accurate), Switch 2 CPU clock, internal resolution (1x to 4x; 3x is supersampling on a 1080 screen, for clean edges),
+  (Accurate / Fast), VU0 timing (Fast / Accurate), Switch 2 CPU and GPU clocks (advanced options; the GPU clock's
+  Auto runs it at its maximum above 1x, where the GPU is the limit), internal resolution (1x to 4x; 3x is supersampling on a 1080 screen, for clean edges),
   and a stats overlay (FPS, full statistics, or with a frame-time graph). Games that switch to an HD
   mode (720p or 1080i, such as Gran Turismo 4) show at 16:9. 1x is the game's own picture as the PS2
   sends it (Gran Turismo 4's 1080i is 576x960, stretched to the screen); 2x resolves all 1080 lines and
@@ -70,13 +71,13 @@ Opened with L + R + L3 + R3 (SL + SR + stick press on a single Joy-Con), in tabs
   crawl, S-Video), brightness boost, screen curvature, rounded corners and vignette.
   Anti-aliasing (Off / SMAA, applied at once): SMAA (Jimenez et al.) finds stair-stepped edges by
   their shape and smooths them with little blur, at little cost. Off by default. For the cleanest edges, a higher
-  internal resolution works as supersampling. Two hacks, off by default, from the game's next start: **Widescreen hack** (the game's 16:9 patch,
-  and a 16:9 picture) and **Progressive Scan hack** (games with a no-interlacing patch draw whole
-  frames instead of alternate lines). Like the other picture settings, these three are set for all games
+  internal resolution works as supersampling. Two options, off by default, from the game's next start: **Force widescreen (where supported)** (the
+  game's 16:9 patch, and a 16:9 picture) and **Force progressive scan (where supported)** (games with a
+  no-interlacing patch draw whole frames instead of alternate lines). Like the other picture settings, these three are set for all games
   in Settings -> Picture, or for one game in the in-game menu ("Settings for: This game").
 - **Controls:** see below.
 
-The menu can pause the game and dim it behind (both optional). Less common options appear with
+The menu can pause the game (optional). The game behind the menu is blurred by default, or can be dimmed or left as it is; on the Picture and Effects tabs it always shows clearly, so you can see your changes. Less common options appear with
 Settings -> App -> Advanced options.
 
 The in-game Emulation tab also offers per-game **Blending accuracy** with Advanced options

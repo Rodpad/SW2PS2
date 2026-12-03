@@ -13,6 +13,8 @@ void ps2_init(const char* systemDir, const char* saveDir, ps2_log_fn log);
 void ps2_set_option(const char* key, const char* value);  // core option (pcsx2_*); before ps2_load unless the core polls it
 // Boots a disc image (path) or the BIOS alone (NULL). Returns NULL or an error.
 const char* ps2_load(const char* path);
+const char* ps2_load_begin(const char* path);  // ps2_load in two parts: the first may run on another thread
+const char* ps2_load_finish(void);             // (main thread, after ps2_load_begin succeeded)
 void ps2_unload(void);
 int ps2_loaded(void);
 void ps2_reset(void);

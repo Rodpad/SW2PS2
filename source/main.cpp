@@ -34,6 +34,7 @@
 static const CoreApi* C = &PS2_CORE;
 #include "crt.h"
 #include "uigfx.h"
+#include "stress.h"
 #ifdef SW2_VK
 #include "vkpresent.h"
 extern int sw2_osd_stats;  // native/armsx2_compat.cpp
@@ -223,7 +224,8 @@ static std::map<string, int> gameReadback;  // 0 Auto, 1 Accurate, 2 Fast
 static std::map<string, int> gameVu0;  // 0 Auto (Fast), 1 Accurate, 2 Fast
 static constexpr int VU0_FAST_CYCLES = 4096;
 static int autoVu0Instant = -1;  // tests ("vu0Instant": cycles, 0 = Accurate)
-static bool autoProgressive = false;  // tests ("progressive": true): the Progressive Scan hack on
+static bool autoProgressive = false;  // tests ("progressive": true): Force progressive scan on
+static double autoTelemetrySec = 0, autoTelemetryNext = 0, autoTelemetryStart = 0;  // tests ("telemetry": seconds): clocks, temperatures, battery
 extern "C" int sw2_vu0_instant __attribute__((weak));  // the core's setting (VU0micro.cpp), read at each program start
 static int autoReadback = -1;  // test runs: -1 = the game's own setting  // Fast = PCSX2-style single precision (sw2_fast_fpu)
 static const char* EE_SPEED_VALUES[4] = {"100% (Normal Speed)", "75% (Underclock)", "60% (Underclock)", "50% (Underclock)"};
@@ -338,8 +340,11 @@ static int ps2EeSpeedGlobal() { return ps2EeSpeed; }
 // comes from OunceSX2, https://github.com/nyathea/OunceSX2). Default: maximum.
 static const vector<string> CPU_CLOCKS = {"Normal", "Boost mode", "Maximum"};
 static int cpuClock = 2;
-static int gpuClock = 0;  // 0 normal, 1 maximum (clock service) -- "GPU clock" setting
-static const vector<string> GPU_CLOCKS = {"Normal", "Maximum"};
+// GPU clock (advanced): Auto (default) runs the GPU at its normal rate at 1x and at its maximum (1389 MHz
+// against 561 handheld, through the clock service) at 2x-4x, where the GS renderer is GPU-bound: Tekken Tag at
+// 3x went from 49 to 60 fps. Normal and Maximum fix it. Applied with the game, its resolution and HD modes.
+static int gpuClock = 0;  // 0 Auto, 1 Normal, 2 Maximum
+static const vector<string> GPU_CLOCKS = {"Auto (Maximum above 1x)", "Normal", "Maximum"};
 static int renderScale = 1;  // the running game's resolution multiplier
 // The game switched the PS2 to an HD video mode (720p, 1080i, 1080p). It shows at 16:9, like an HD
 // signal on a TV, and renders at the player's resolution, except 3x and 4x, which render at 2x: an HD
@@ -350,11 +355,12 @@ static bool hdWatchArmed = false;  // set once the started game reports a standa
 static const int HD_MAX_SCALE = 2;
 static const char* hdModeName(int m) { return m == 7 ? "720p" : m == 8 ? "1080i" : m == 9 ? "1080p" : "SD"; }
 static bool runningHw = false;  // the running game is on a GPU renderer (resolution can change)
+static void applyGpuClock(bool gameOn);  // GPU clock for the setting and resolution (defined with the clocks)
 // Advanced options: hidden by default, leaving what a console's own emulator offers.
 static bool showAdvanced = false;  // default: hidden (also after Reset all settings)
-static const vector<string> ADVANCED_SETTINGS = {"Debug logging", "Emulated CPU speed (next start)", "CPU boost mode (next start)", "Scale", "Overscan", "Signal", "Curvature", "Corner radius", "Corner softness", "Vignette", "Vignette size",
-    "Brightness boost", "Stats", "Run-ahead", "Frame delay (60 Hz)", "Audio buffer", "Display", "Fast-forward speed", "Dim game in menu", "Audio filter", "Turbo speed"};
-static const vector<string> ADVANCED_MENU = {"Run-ahead", "Stats", "Scale", "Overscan", "Signal", "Curvature", "Corner radius", "Corner softness", "Vignette", "Blending accuracy",
+static const vector<string> ADVANCED_SETTINGS = {"Debug logging", "Emulated CPU speed (next start)", "CPU boost mode (next start)", "Switch 2 CPU clock (next start)", "GPU clock", "Scale", "Overscan", "Signal", "Curvature", "Corner radius", "Corner softness", "Vignette", "Vignette size",
+    "Brightness boost", "Stats", "Run-ahead", "Frame delay (60 Hz)", "Audio buffer", "Display", "Fast-forward speed", "In-game menu background", "Audio filter", "Turbo speed"};
+static const vector<string> ADVANCED_MENU = {"Run-ahead", "Stats", "Switch 2 CPU clock", "GPU clock", "Scale", "Overscan", "Signal", "Curvature", "Corner radius", "Corner softness", "Vignette", "Blending accuracy",
     "Vignette size", "Brightness boost", "Settings for", "Resolution"};
 static int cornerRadius = 0, cornerSoftness = 1, vignette = 0, vignetteSize = 0, curvature = 0, shader = 6, signalMode = 0, boost = 0;
 // Button mapping per player (Switch A, B, X, Y, L, R -> FACE_CHOICES).
@@ -409,7 +415,19 @@ static u64 touchPress = 0;
 static bool tapThisFrame = false;  // a tap was let go this frame (its target was already lit while held)  // buttons a tap presses for one frame (read by the menus)
 static bool touchUp = false, touchDown = false;  // a tap's one-step move
 static int turboRate = 1, volumeLevel = 10, audioFilter = 0;
-static bool autoLoadState = false, pauseInMenu = false, dimInMenu = false;
+static bool autoLoadState = false, pauseInMenu = false;
+// What shows of the game behind the in-game menu: 0 as it is, 1 dimmed, 2 blurred and dimmed. On the menu's
+// Picture and Effects tabs it always shows as it is, so changes there can be seen.
+static int menuBackdrop = 2;
+static const vector<string> MENU_BACKDROPS = {"Off", "Dimmed", "Blurred"};
+static void drawMenuBackdrop() {
+  if (menuBackdrop == 1) gfx::rect(0, 0, gfx::UI_W, gfx::UI_H, gfx::Color{0, 0, 0, 0.6f});
+  else if (menuBackdrop == 2) gfx::blurBackdrop(0.5f);
+}
+// Settings -> Quick-resume save (on by default): quitting a game saves a state of its own (RESUME_SLOT,
+// not one of the player's slots) that opening the game offers first (savestates.inc).
+static bool resumeOnQuit = true;
+static const int RESUME_SLOT = 99;
 // At most one frame in flight: input is read only after the previous frame
 // finished on the GPU (the driver default let frames queue up: 100+ ms lag).
 static const int frameQueue = 1;
@@ -421,7 +439,7 @@ static const float VIB_GAIN[4] = {0.0f, 0.5f, 1.0f, 1.6f};
 static int vibLevel = 2;  // index into VIB_LEVELS: Normal by default
 static bool vibration = true;  // (settings before vibLevel: on = Normal, off = Off)
 static vector<string> widescreenGames;  // games shown at 16:9, with the core's widescreen patch from their next start
-// Picture -> Widescreen hack / Progressive Scan hack: for all games (Settings) or one game (the in-game menu's
+// Picture -> Force widescreen / Force progressive scan (where supported): for all games (Settings) or one game (the in-game menu's
 // "Settings for"), like the other picture settings; off by default. Widescreen: the game's 16:9 patch
 // (from its next start) and a 16:9 picture. Progressive Scan: its no-interlacing patch, if it has one
 // (from its next start). widescreenGames: games turned on before the hack became a picture setting.
@@ -429,6 +447,10 @@ static bool widescreenHack = false, progressiveHack = false;
 // Settings -> App -> Updates: which GitHub releases the app updates itself from (updater, SW2UI).
 // 0 Stable (full releases), 1 Preview (experimental builds too); -1: not chosen yet, follows this build.
 static int updateChannel = -1;
+// Settings -> App -> Check for updates at start, on by default (-1: never changed, on; 0 off; 1 on): a quiet
+// check at each start, and an offer once for each new version (updateAnnounced: the last offered).
+static int autoUpdateCheck = -1;
+static string updateAnnounced;
 // Picture -> Anti-aliasing: Off / SMAA (SW2UI's picture pass on the frame at the internal resolution, before
 // our shaders; finds edges by their shape, so edges are smoothed with little blur). Off by default. Applies at
 // once; all games or per game, like the hacks. (The core's FXAA was tried and dropped: SMAA looks better, and
@@ -508,6 +530,7 @@ static const char* switchButtonName(int bit) {
 // Automated test (autotest.json, see main): overrides apply to one run and are not saved.
 static bool autoTest = false, autoAgent = false, autoWaiting = false, autoUnthrottled = false, autoUnthrottledOn = false;
 extern "C" void sw2ax_set_unthrottled(int on) __attribute__((weak));
+extern "C" float sw2ax_gpu_ms(void) __attribute__((weak));  // the core's GPU time a frame (ms)
 extern "C" int sw2ax_video_mode(void) __attribute__((weak));
 static bool autoNoActivity = true;  // test: no periodic appletReportUserIsActive unless "activity": true
 static double autoActivityNext = 0;
@@ -645,7 +668,7 @@ static GameVals gameValues() {
                 cornerRadius, cornerSoftness, vignette, vignetteSize, curvature, shader, signalMode, boost, widescreenHack ? 1 : 0, progressiveHack ? 1 : 0, aaMode};
   return g;
 }
-// The running game's Widescreen hack: the picture setting, or on from before it was one.
+// The running game's Force widescreen: the picture setting, or on from before it was one.
 static bool widescreenOn() { return running && !autoFixedSettings && (widescreenHack || contains(widescreenGames, running->name)); }
 // A game's hack before it starts (its picture settings load later): its own settings file, or all games'.
 static bool startHack(const string& name, const char* key, bool global) {
@@ -723,14 +746,14 @@ static Json settingsJson(const GameVals& g) {
   { Json vu = Json::object(); for (auto& kv : gameVu0) if (kv.second) vu.set(kv.first, Json::number(kv.second)); j.set("gameVu0", vu); }
   { Json b = Json::object(); for (auto& kv : gameBlending) if (kv.second) b.set(kv.first, Json::number(kv.second)); j.set("gameBlending", b); }
   { Json r = Json::object(), k = Json::object(); for (auto& kv : gameRate) if (kv.second) r.set(kv.first, Json::number(kv.second)); for (auto& kv : gameSkip) if (kv.second) k.set(kv.first, Json::number(kv.second)); j.set("gameRate", r); j.set("gameSkip", k);
-    Json rs = Json::object(); for (auto& kv : gameRes) if (kv.second) rs.set(kv.first, Json::number(kv.second)); j.set("gameRes", rs); j.set("res1x", Json::boolean(true)); j.set("updateChannel", Json::number(updateChannel)); j.set("res3x", Json::boolean(true)); j.set("debugLog", Json::boolean(debugLog)); j.set("touch", Json::boolean(touchControls)); j.set("menuButton", Json::number(menuButtonMode)); j.set("detailsPanel", Json::boolean(detailsPanel)); j.set("gridView", Json::boolean(gridView)); j.set("artAsked", Json::boolean(artAsked)); j.set("gameTitles", Json::boolean(gameTitles)); j.set("theme", Json::number(themeIndex)); j.set("themeName", Json::string(THEMES[themeIndex].name));
+    Json rs = Json::object(); for (auto& kv : gameRes) if (kv.second) rs.set(kv.first, Json::number(kv.second)); j.set("gameRes", rs); j.set("res1x", Json::boolean(true)); j.set("updateChannel", Json::number(updateChannel)); j.set("autoUpdateCheck", Json::number(autoUpdateCheck)); j.set("updateAnnounced", Json::string(updateAnnounced)); j.set("res3x", Json::boolean(true)); j.set("debugLog", Json::boolean(debugLog)); j.set("touch", Json::boolean(touchControls)); j.set("menuButton", Json::number(menuButtonMode)); j.set("detailsPanel", Json::boolean(detailsPanel)); j.set("gridView", Json::boolean(gridView)); j.set("artAsked", Json::boolean(artAsked)); j.set("gameTitles", Json::boolean(gameTitles)); j.set("theme", Json::number(themeIndex)); j.set("themeName", Json::string(THEMES[themeIndex].name));
     for (int pl = 0; pl < 4; pl++) { Json m = Json::array(); for (int i = 0; i < 16; i++) m.a.push_back(Json::number(padMap[pl][i])); j.set("padMap" + std::to_string(pl + 1), m); }
     j.set("multitap", Json::boolean(multitapDefault));
     { Json g = Json::object(); for (auto& kv : gameMultitap) g.set(kv.first, Json::boolean(kv.second)); j.set("gameMultitap", g); }
     { Json g = Json::object();
       for (auto& kv : gamePadMaps) { Json both = Json::array(); for (int pl = 0; pl < 4; pl++) { Json m = Json::array(); for (int i = 0; i < 16; i++) m.a.push_back(Json::number(kv.second.m[pl][i])); both.a.push_back(m); } g.set(kv.first, both); }
-      j.set("gamePadMaps", g); } j.set("ee75", Json::boolean(true)); j.set("zfastDefault", Json::boolean(true)); } j.set("fastReadback", strings(fastReadbackGames)); j.set("cpuClock", Json::number(cpuClock)); j.set("gpuClock", Json::number(gpuClock));
-  j.set("autoLoad", Json::boolean(autoLoadState)); j.set("pauseMenu", Json::boolean(pauseInMenu)); j.set("vibration", Json::boolean(vibLevel != 0)); j.set("vibLevel", Json::number(vibLevel)); j.set("dimMenu", Json::boolean(dimInMenu));
+      j.set("gamePadMaps", g); } j.set("ee75", Json::boolean(true)); j.set("zfastDefault", Json::boolean(true)); } j.set("fastReadback", strings(fastReadbackGames)); j.set("cpuClock", Json::number(cpuClock)); j.set("gpuClockMode", Json::number(gpuClock));
+  j.set("autoLoad", Json::boolean(autoLoadState)); j.set("resumeOnQuit", Json::boolean(resumeOnQuit)); j.set("pauseMenu", Json::boolean(pauseInMenu)); j.set("vibration", Json::boolean(vibLevel != 0)); j.set("vibLevel", Json::number(vibLevel)); j.set("menuBackdrop", Json::number(menuBackdrop));
   return j;
 }
 static void saveSettings() {
@@ -761,10 +784,11 @@ static void applySettingsJson(const Json& v) {
   if (const Json* r = v.get("favourites")) if (r->isArr()) { favourites.clear(); for (auto& x : r->a) if (x.isStr()) favourites.push_back(x.s); }
   if (const Json* r = v.get("widescreen")) if (r->isArr()) { widescreenGames.clear(); for (auto& x : r->a) if (x.isStr()) widescreenGames.push_back(x.s); }
   if (const Json* b = v.get("autoLoad")) if (b->isBool()) autoLoadState = b->b;
+  if (const Json* b = v.get("resumeOnQuit")) if (b->isBool()) resumeOnQuit = b->b;
   if (const Json* b = v.get("pauseMenu")) if (b->isBool()) pauseInMenu = b->b;
   if (const Json* b = v.get("vibration")) if (b->isBool()) vibration = b->b;
   vibLevel = v.get("vibLevel") ? pick(v.get("vibLevel"), VIB_LEVELS.size(), 2) : (vibration ? 2 : 0);
-  if (const Json* b = v.get("dimMenu")) if (b->isBool()) dimInMenu = b->b;
+  if (const Json* b = v.get("menuBackdrop")) if (b->isNum()) menuBackdrop = std::max(0, std::min(2, (int)b->n));
   statsLevel = pick(v.get("statsLevel"), STATS_LEVELS.size(), statsLevel);
   if (const Json* b = v.get("advanced")) if (b->isBool()) showAdvanced = b->b;
   if (const Json* r = v.get("romDir")) if (r->isStr() && !r->s.empty()) romDir = r->s;
@@ -791,6 +815,8 @@ static void applySettingsJson(const Json& v) {
   if (!v.get("zfastDefault") && shader == 2) shader = 6;  // zfast CRT became the default shader (2026-11-19); once, for settings saved on the old default
   if (const Json* d = v.get("debugLog")) if (d->isBool()) debugLog = d->b;
   updateChannel = pick(v.get("updateChannel"), 2, -1);
+  if (const Json* a = v.get("autoUpdateCheck")) if (a->isNum() && a->n >= -1 && a->n <= 1) autoUpdateCheck = (int)a->n;
+  if (const Json* a = v.get("updateAnnounced")) if (a->isStr()) updateAnnounced = a->s;
   if (const Json* d = v.get("touch")) if (d->isBool()) touchControls = d->b;
   menuButtonMode = pick(v.get("menuButton"), MENU_BUTTON_MODES.size(), menuButtonMode);
   if (const Json* d = v.get("detailsPanel")) if (d->isBool()) detailsPanel = d->b;
@@ -824,7 +850,7 @@ static void applySettingsJson(const Json& v) {
   {  // settings before v8 had boost on/off: those start on the new default (Maximum)
     const Json* ver = v.get("v");
     if (ver && ver->isNum() && ver->n >= 8) cpuClock = pick(v.get("cpuClock"), CPU_CLOCKS.size(), cpuClock);
-    gpuClock = 0;  // the GPU stays at the system rate: Maximum (1389 MHz) gained nothing measured, and the GPU is not the limit
+    gpuClock = pick(v.get("gpuClockMode"), GPU_CLOCKS.size(), 0);  // ("gpuClock" before: always reset to Normal; now Auto)
   }
   runAhead = 0; ffMode = 0; rewindOn = false;  // not on this core
   // ("crt": the CRT strip styles were replaced by shaders in 2.5.0; old values are ignored.)
@@ -1134,7 +1160,7 @@ static void checkHdVideoMode() {
   hdVideoMode = hd;
   const int want = wantedRenderScale();
   record("video mode: %s%s", hd ? hdModeName(hd) : "standard definition", runningHw && want != renderScale ? (hd ? ", renders at 2x (too big to show above it)" : ", resolution back to the setting") : "");
-  if (want != renderScale) { renderScale = want; ps2core_option("pcsx2_upscale_multiplier", resolutionValueFor(want)); }
+  if (want != renderScale) { renderScale = want; ps2core_option("pcsx2_upscale_multiplier", resolutionValueFor(want)); applyGpuClock(true); }
   fitPicture(); crtKey.clear(); applyCrt();
 }
 // Shows the core's latest frame; refits the picture when the SNES changes
@@ -1196,6 +1222,7 @@ static string scaleLabel(int i) {
 }
 
 #include "toasts.inc"  // (shared: sw2ui/source)
+#include "fade.inc"  // (shared: sw2ui/source)
 /* ---------------- Timing and stats ---------------- */
 static double shownTimes[601];
 static int shownHead = 0, shownCount = 0;
@@ -1347,6 +1374,12 @@ static void saveState() {
 // ARMSX2 boots its virtual machine in the background after a game starts and turns a state
 // down until that is done, so a refused load is retried each frame for up to 20 s.
 static int pendingLoadSlot = 0, pendingLoadTries = 0;
+// After a save state loads at start, fade.inc's fadeHold keeps the screen black until the loaded game has drawn
+// pictures of its own: until then the screen still shows the boot's last picture (often white).
+static int blackAfterLoad = 0;        // refreshes still kept black at least
+static int blackGameFrames = 0;       // the loaded game's own frames still to wait for
+static unsigned blackFrameSeq = 0;    // (sw2_game_frame_intervals' place)
+static double blackLimit = 0;         // (at most until then)
 extern "C" __attribute__((weak)) int sw2ax_game_booted();
 static int bootedFrames = 0;  // frames since the game took over from the BIOS (see stateLoadReady)
 // A state can load once the game has booted and settled: loaded during the BIOS boot, it makes the
@@ -1362,7 +1395,6 @@ static void loadState(bool quietIfNone, int n) {
   pendingLoadSlot = 0;
   if (!stateLoadReady()) {  // still booting: held until the game is running (emulateShown)
     pendingLoadSlot = n; pendingLoadSize = (long)d.size(); pendingLoadTries = 0;
-    if (!quietIfNone) showToast("Loading slot " + std::to_string(n) + " once the game has started...", 3000);
     return;
   }
   if (!C->state_load((long)d.size())) {
@@ -1370,7 +1402,7 @@ static void loadState(bool quietIfNone, int n) {
     showToast("State load failed"); return;
   }
   C->audio_reset();
-  showToast("Loaded slot " + std::to_string(n));
+  // (no message: the game is visibly back where it was)
 }
 static int newestSlot() {
   int best = 0; double bestT = 0;
@@ -1388,7 +1420,7 @@ static string romCheck(const vector<uint8_t>& d) {
 }
 
 /* ---------------- Game lifecycle ---------------- */
-static void quitGame();
+static void quitGame(bool keepPlace = true);  // keepPlace: save the Resume state (not after an emulation error)
 // Reads a .sfc/.smc file, or the first one inside a .zip.
 static bool readRom(const Rom& rom, vector<uint8_t>& data, string& err) {
   string path = rom.dir + "/" + rom.name;
@@ -1433,6 +1465,27 @@ static void applySwitchClock() {
   if (cpuClock == 2) { if (!clkMaxPrev) clockMaxApply(true); }
   else if (clkMaxPrev) clockMaxApply(false);
 }
+// The GPU clock for the setting, now (and its normal rate back when the game ends: gpuRaisedFromHz).
+static u32 gpuRaisedFromHz = 0;
+static void applyGpuClock(bool gameOn) {
+  const bool wantMax = gameOn && (gpuClock == 2 || (gpuClock == 0 && runningHw && renderScale > 1));
+  if (wantMax == (gpuRaisedFromHz != 0)) return;
+  if (R_FAILED(clkrstInitialize())) return;
+  ClkrstSession gpu;
+  if (R_SUCCEEDED(clkrstOpenSession(&gpu, PcvModuleId_GPU, 3))) {
+    u32 now = 0; clkrstGetClockRate(&gpu, &now);
+    if (wantMax) {
+      u32 gr[32] = {}, gmx = 0; s32 gn = 0; PcvClockRatesListType gt = PcvClockRatesListType_Invalid;
+      if (R_SUCCEEDED(clkrstGetPossibleClockRates(&gpu, gr, 32, &gt, &gn)) && gn > 0) { if (gt == PcvClockRatesListType_Range && gn >= 2) gmx = gr[1]; else for (int i = 0; i < gn && i < 32; i++) gmx = std::max(gmx, gr[i]); }
+      if (gmx > now) { const Result rg = clkrstSetClockRate(&gpu, gmx); gpuRaisedFromHz = now; u32 after = 0; clkrstGetClockRate(&gpu, &after); record("clock: GPU %u -> %u MHz (%s, %dx; rc %x)", now / 1000000, after / 1000000, GPU_CLOCKS[gpuClock].c_str(), renderScale, rg); }
+    } else {
+      const Result rg = clkrstSetClockRate(&gpu, gpuRaisedFromHz); u32 after = 0; clkrstGetClockRate(&gpu, &after);
+      record("clock: GPU back to %u MHz (rc %x)", after / 1000000, rg); gpuRaisedFromHz = 0;
+    }
+    clkrstCloseSession(&gpu);
+  }
+  clkrstExit();
+}
 static void clockMaxApply(bool on) {
   if (R_FAILED(clkrstInitialize())) { record("clock: clkrst unavailable"); return; }
   ClkrstSession cpu, gpu;
@@ -1455,12 +1508,6 @@ static void clockMaxApply(bool on) {
       u32 before = 0; clkrstGetClockRate(&gpu, &before);
       Result rg = clkrstSetClockRate(&gpu, (u32)gpuClockMhz * 1000000u); gpuPrevHz = before;
       clkrstGetClockRate(&gpu, &gh); record("clock: GPU %u -> %u MHz requested %d (rc %x)", before / 1000000, gh / 1000000, gpuClockMhz, rg);
-    } else if (g && gpuClock == 1) {  // the GPU's highest rate too (GoW2 was GPU-bound at 561 MHz)
-      u32 gr[32] = {}; s32 gn = 0; PcvClockRatesListType gt = PcvClockRatesListType_Invalid; u32 gmx = 0;
-      if (R_SUCCEEDED(clkrstGetPossibleClockRates(&gpu, gr, 32, &gt, &gn)) && gn > 0) { if (gt == PcvClockRatesListType_Range && gn >= 2) gmx = gr[1]; else for (int i = 0; i < gn && i < 32; i++) gmx = std::max(gmx, gr[i]); }
-      u32 before = 0; clkrstGetClockRate(&gpu, &before);
-      if (gmx > before) { Result rg = clkrstSetClockRate(&gpu, gmx); gpuPrevHz = before; record("clock: GPU %u -> max %u MHz (rc %x)", before / 1000000, gmx / 1000000, rg); }
-      clkrstGetClockRate(&gpu, &gh);
     }
     record("clock: CPU %u -> %u MHz (max %u, rc %x; rates type %d:%s), GPU %u MHz", now / 1000000, after / 1000000, mx / 1000000, rs, (int)type, list.c_str(), gh / 1000000);
     {  // memory (EMC): its possible rates, and its highest when asked (memClockMax)
@@ -1516,7 +1563,9 @@ static string appSelfPath;
 static int effectiveUpdateChannel() { return updateChannel >= 0 ? updateChannel : (strstr(APP_VERSION, "-") ? 1 : 0); }
 static const char* channelName(int c) { return c == 1 ? "Preview" : "Stable"; }
 static bool updateScreen = false;  // the update's boxes are showing (from the check to the end), over the game list
-static void leaveUpdate() { updateScreen = false; mode = "settings"; }
+static string updateReturnMode = "settings";  // where the update's boxes go back to (the game list for the check at start)
+static bool quietUpdateCheck = false;  // the check at start: nothing is shown unless there is a new version to offer
+static void leaveUpdate() { updateScreen = false; mode = updateReturnMode; }
 static string updateRowValue() {
   const updater::Status u = updater::status();
   if (u.phase == updater::CHECKING) return "Checking...";
@@ -1534,6 +1583,31 @@ static bool relaunchFor(const Rom& rom) {
   record("relaunching for %s (fresh process per game)", rom.name.c_str());
   quitApp = true;
   return true;
+}
+static void startLoaded(const Rom& rom, bool biosOnly, const char* err);
+static Rom loadingRom;  // a game loading in the background (fadeLoading)
+static bool loadingBios = false;
+static double loadStartedAt = 0;
+static double loadedAt = 0;  // (for the log: how long the boot to a save state took)
+static s32 loadMainPriority = 0x2C;
+// The game loading in the background: the core starts on a second thread while the screen fades out (this thread
+// runs above the core's start-up threads meanwhile: they may share its core). The rest (the display opening, which
+// must happen on this thread and holds it up) waits for black, so the hold isn't seen.
+static bool loadingWanted();
+static void drawLoadingText();
+struct LoadingFrames;
+static bool loadingFinish(const char** err);
+static void pollLoading() {
+  if (!fadeLoading || fadeAction) return;  // (still fading out)
+  const char* err = nullptr;
+  if (!ps2core_load_ready()) return;
+  const double t = nowMs();
+  loadingFinish(&err);  // (the display opens: "Loading" goes on meanwhile)
+  svcSetThreadPriority(CUR_THREAD_HANDLE, loadMainPriority);
+  record("display opened in %.0f ms", nowMs() - t);
+  startLoaded(loadingRom, loadingBios, err);
+  loadedAt = nowMs();
+  fadeLoadDone();
 }
 static void startGame(const Rom& rom, bool biosOnly = false) {
   if (!biosOnly) {
@@ -1599,7 +1673,7 @@ static void startGame(const Rom& rom, bool biosOnly = false) {
   ps2core_option("pcsx2_widescreen_hint", widescreen ? "enabled (16:9)" : "disabled");
   const bool progressive = !biosOnly && (autoFixedSettings ? autoProgressive : startHack(rom.name, "progressiveHack", progressiveHack));
   ps2core_option("armsx2_no_interlacing_patches", progressive ? "enabled" : "disabled");
-  if (progressive) record("Progressive Scan hack: on (the game's no-interlacing patch, if it has one)");
+  if (progressive) record("Force progressive scan: on (the game's no-interlacing patch, if it has one)");
   for (auto& o : autoOptions) ps2core_option(o.first.c_str(), o.second.c_str());
   if (autoFixedSettings) ps2core_option("armsx2_cheats", "disabled");
   {  // leak check across game starts
@@ -1624,6 +1698,7 @@ static void startGame(const Rom& rom, bool biosOnly = false) {
   coreLogLines = 0;  // the core log limit is per game, so a later game's start-up is logged too
   record("Starting %s: BIOS %s, renderer %s%s, %dx, EE %s, FPU %s, CPU clock %s, cycle skip %s, list entry %s", rom.name.c_str(), bios, gpu || vulkan ? "GPU" : "software", vulkan ? " (Vulkan)" : "", renderScale, EE_SPEEDS[rate].c_str(), FPU_MODES[ps2Fpu].c_str(), CPU_CLOCKS[cpuClock].c_str(), CYCLE_SKIPS[skip].c_str(), speedDefault(rom.name) ? speedDefault(rom.name)->title : "none");
   applySwitchClock();
+  applyGpuClock(!biosOnly);
   if (R_SUCCEEDED(clkrstInitialize())) {  // the clocks this game starts with, for the log
     u32 c = 0, g = 0; ClkrstSession ses;
     if (R_SUCCEEDED(clkrstOpenSession(&ses, PcvModuleId_CpuBus, 3))) { clkrstGetClockRate(&ses, &c); clkrstCloseSession(&ses); }
@@ -1631,14 +1706,27 @@ static void startGame(const Rom& rom, bool biosOnly = false) {
     clkrstExit();
     record("clocks at game start: CPU %u MHz, GPU %u MHz", c / 1000000, g / 1000000);
   }
-  // Loading takes a moment: say so.
-  gfx::beginFrame(col(C_BG)); gfx::text("Starting " + stripNes(rom.name) + "...", 60, 60, 30, col(C_TEXT)); gfx::endFrame(0);
-  gfx::beginFrame(col(C_BG)); gfx::text("Starting " + stripNes(rom.name) + "...", 60, 60, 30, col(C_TEXT));
   core_rom_name = biosOnly ? nullptr : romPath.c_str();
 #ifdef SW2_VK
   if (vulkan) { std::string err; if (!vkp::prepare(err)) record("vulkan: %s", err.c_str()); }
 #endif
-  if (const char* err = C->load()) {
+  loadStartedAt = nowMs();
+  // Starting behind fade.inc's early fade: the load runs on a second thread while the screen fades out
+  // (startLoaded follows, from the main loop)
+  svcGetThreadPriority(&loadMainPriority, CUR_THREAD_HANDLE);
+  if (fadeCover && ps2core_load_async(loadMainPriority)) {
+    loadingRom = rom; loadingBios = biosOnly; fadeLoading = true;
+    svcSetThreadPriority(CUR_THREAD_HANDLE, loadMainPriority - 1);  // (back once loaded: pollLoading)
+    return;
+  }
+  // Otherwise it holds everything up for a moment, with no message: black after a fade out
+  gfx::beginFrame(gfx::Color{0, 0, 0, 1}); gfx::endFrame(0);
+  gfx::beginFrame(gfx::Color{0, 0, 0, 1});
+  startLoaded(rom, biosOnly, C->load());
+}
+static void startLoaded(const Rom& rom, bool biosOnly, const char* err) {
+  record("loaded in %.0f ms%s", nowMs() - loadStartedAt, fadeLoading ? " (in the background)" : "");
+  if (err) {
     C->unload();
 
     appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
@@ -1697,7 +1785,7 @@ static void startGame(const Rom& rom, bool biosOnly = false) {
   fitPicture(); crtKey.clear(); applyCrt();
   hintUntil = nowMs() + 6000;
   bootedFrames = 0;
-  if (autoLoadState && !autoTest && !biosOnly) loadState(true, newestSlot());
+  if (autoLoadState && !autoTest && !biosOnly) if (resumeOnQuit && exists(statePath(RESUME_SLOT))) loadState(true, RESUME_SLOT);  // Auto-load Quick-resume save
   resetClock(); mode = "running"; comboLatch = true;
   resetRewind(); emuAcc = 0; ffLatched = false; fastForward = false;
   setAudioRatio(1); setOutputTempo(1); resetAudioMeasurements();
@@ -1708,15 +1796,32 @@ static void startGame(const Rom& rom, bool biosOnly = false) {
   playSavedAt = nowMs(); playAccumSec = 0;
   record("Started %s", rom.name.c_str());
 }
-static void quitGame() {
+// Quick-resume save: the game as it is, saved as the Resume state with its preview, when it is quit.
+static void saveResumeState() {
+  if (!resumeOnQuit || !running || running->bios || autoTest || !stateLoadReady() || pendingLoadSlot) return;
+  const string path = statePath(RESUME_SLOT), png = path + ".png";
+  remove(png.c_str());  // (an old image must never describe a new state)
+  gfx::beginFrame(gfx::Color{0, 0, 0, 1});  // the preview: the last frame without effects, never shown
+  gfx::pictureDrawClean(picture, picX, picY, picW, picH, picCX, picCY, picCW, picCH);
+  const bool shot = gfx::screenshotThumbnail((png + ".new").c_str());
+  gfx::beginFrame(gfx::Color{0, 0, 0, 1}); gfx::endFrame(0);  // (black, as the fade out left it; no message)
+  const long len = C->state_save();
+  if (!len || !writeFile(path + ".new", C->state_buffer(len), len)) { remove((path + ".new").c_str()); remove((png + ".new").c_str()); return; }
+  remove(path.c_str());
+  if (rename((path + ".new").c_str(), path.c_str()) != 0) { remove((path + ".new").c_str()); remove((png + ".new").c_str()); return; }
+  if (shot && rename((png + ".new").c_str(), png.c_str()) != 0) remove((png + ".new").c_str());
+}
+static void quitGame(bool keepPlace) {
   pendingLoadSlot = 0;
   if (sw2ax_crash_watch) sw2ax_crash_watch(0);  // a test's crash watch ends with its game
   if (!running) return;
+  if (keepPlace) saveResumeState();
   if (!running->bios) flushPlaytime(running->name);
   saveSram(true);
   C->unload();
   appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
   if (clkMaxPrev) clockMaxApply(false);
+  applyGpuClock(false);
   if (running->perGame) setGameValues(running->globalVals);
   delete running; running = nullptr;
   orderRoms();
@@ -1940,6 +2045,7 @@ static void applyResolutionLive() {
   if (want == renderScale) return;
   renderScale = want;
   ps2core_option("pcsx2_upscale_multiplier", resolutionValueFor(want));
+  applyGpuClock(true);  // Auto: Maximum above 1x
   pictureChanged();
   record("resolution: %s now %s (renders at %dx)", running->name.c_str(), RESOLUTIONS[r].c_str(), want);
   if (want == RESOLUTION_SCALE[r]) showToast("Resolution " + RESOLUTIONS[r], 2000);
@@ -2004,16 +2110,16 @@ static vector<MenuItem> menuItemsFor(int cat, bool adv) {
       act("Save state", [] { openStateSlots(true); }),
       act("Load state", [] { openStateSlots(false); }),
       act("Reset", [] { C->reset(0); closeMenu(); showToast("Reset"); }),
-      act(running->bios ? "Exit BIOS" : "Quit game", [] { quitGame(); }),
+      act(running->bios ? "Exit BIOS" : "Quit game", [] { closeMenu(); fadeThen([] { if (running) quitGame(); }); }),  // (the menu goes first: the game fades)
       opt("Run-ahead", [] { return RUN_AHEADS; }, [] { return runAhead; }, [](int v) { runAhead = v; }, saveSettings),
       opt("Stats", [] { return STATS_LEVELS; }, [] { return statsLevel; }, [](int v) { statsLevel = v; }, [] { resetGraph(); saveSettings(); }),
       opt("Anti-aliasing", [] { return AA_MODES; }, [] { return aaMode; }, [](int v) { aaMode = v; },
           [] { pictureChanged(); showToast("Anti-aliasing " + AA_MODES[aaMode] + (running->perGame ? " for this game" : " for all games"), 2500); }),
       // Picture settings like the others ("Settings for": all games or this one); the patches apply from the next start.
-      opt("Widescreen hack", [] { return OFF_ON; }, [] { return widescreenOn() ? 1 : 0; },
+      opt("Force widescreen (where supported)", [] { return OFF_ON; }, [] { return widescreenOn() ? 1 : 0; },
           [](int v) { widescreenGames.erase(std::remove(widescreenGames.begin(), widescreenGames.end(), running->name), widescreenGames.end()); widescreenHack = v != 0; },
           [] { pictureChanged(); showToast(string(widescreenHack ? "16:9 now" : "4:3 now") + (running->perGame ? " for this game" : " for all games") + ". The widescreen patch follows from the next start", 4000); }),
-      opt("Progressive Scan hack", [] { return OFF_ON; }, [] { return progressiveHack ? 1 : 0; }, [](int v) { progressiveHack = v != 0; },
+      opt("Force progressive scan (where supported)", [] { return OFF_ON; }, [] { return progressiveHack ? 1 : 0; }, [](int v) { progressiveHack = v != 0; },
           [] { pictureChanged(); showToast(string(progressiveHack ? "On" : "Off") + (running->perGame ? " for this game" : " for all games") + " from the next start (games with a no-interlacing patch)", 4000); }),
       // These apply at once (the core recompiles: a short hitch); saved for this game.
       opt("PS2 CPU speed", [] { vector<string> a = {"Auto (" + EE_SPEEDS[autoRate(running->name)] + ")"}; for (auto& x : EE_SPEEDS) a.push_back(x); return a; },
@@ -2037,6 +2143,7 @@ static vector<MenuItem> menuItemsFor(int cat, bool adv) {
           [](int v) { gameBlending[running->name] = v; }, [] { saveSettings(); applyBlendingLive(); }),
       opt("Switch 2 CPU clock", [] { return CPU_CLOCKS; }, [] { return cpuClock; }, [](int v) { cpuClock = v; },
           [] { saveSettings(); applySwitchClock(); record("live: Switch 2 CPU clock %s", CPU_CLOCKS[cpuClock].c_str()); }),
+      opt("GPU clock", [] { return GPU_CLOCKS; }, [] { return gpuClock; }, [](int v) { gpuClock = v; }, [] { saveSettings(); applyGpuClock(true); }),
       opt("Resolution", [] { vector<string> a = {"Auto (" + RESOLUTIONS[ps2Resolution] + ")"}; for (auto& x : RESOLUTIONS) a.push_back(x); return a; },
           [] { auto it = gameRes.find(running->name); return it == gameRes.end() ? 0 : it->second; },
           [](int v) { gameRes[running->name] = v; }, [] { saveSettings(); applyResolutionLive(); }),
@@ -2082,13 +2189,13 @@ static vector<MenuItem> menuItemsFor(int cat, bool adv) {
   };
   {
     vector<MenuItem> kept;
-    static const vector<string> EMU = {"PS2 CPU speed", "PS2 CPU cycle skip", "GPU readbacks", "Blending accuracy", "Switch 2 CPU clock", "Stats"};
-    static const vector<string> PIC = {"Resolution", "Aspect", "Scale", "Overscan", "Settings for", "Anti-aliasing", "Widescreen hack", "Progressive Scan hack"};
+    static const vector<string> EMU = {"PS2 CPU speed", "PS2 CPU cycle skip", "GPU readbacks", "Blending accuracy", "Switch 2 CPU clock", "GPU clock", "Stats"};
+    static const vector<string> PIC = {"Resolution", "Aspect", "Scale", "Overscan", "Settings for", "Anti-aliasing", "Force widescreen (where supported)", "Force progressive scan (where supported)"};
     static const vector<string> EFFECTS = {"Signal", "Shader", "Brightness boost", "Curvature", "Corner radius", "Corner softness", "Vignette", "Vignette size"};
     static const vector<string> CTL = {"Pair controllers", "Player 1 buttons", "Player 2 buttons", "Multitap (players 3-4)", "Player 3 buttons", "Player 4 buttons", "Reset buttons to standard"};
     auto catOf = [](const string& l) { return contains(EMU, l) ? 1 : contains(PIC, l) ? 2 : contains(EFFECTS, l) ? 3 : contains(CTL, l) ? 4 : 0; };
     const bool multitap = running && multitapFor(running->name);
-    for (auto& m : items) if ((!running->bios || (m.label != "Reset game settings" && m.label != "Save state" && m.label != "Load state" && m.label != "Cheats..." && m.label != "Widescreen hack" && m.label != "Progressive Scan hack" && m.label != "Settings for" && m.label != "PS2 CPU speed" && m.label != "PS2 CPU cycle skip" && m.label != "GPU readbacks" && m.label != "Blending accuracy" && m.label != "Resolution" && m.label != "Player 1 buttons" && m.label != "Player 2 buttons" && m.label != "Player 3 buttons" && m.label != "Player 4 buttons" && m.label != "Reset buttons to standard" && m.label != "Multitap (players 3-4)")) && m.label != "Run-ahead" &&
+    for (auto& m : items) if ((!running->bios || (m.label != "Reset game settings" && m.label != "Save state" && m.label != "Load state" && m.label != "Cheats..." && m.label != "Force widescreen (where supported)" && m.label != "Force progressive scan (where supported)" && m.label != "Settings for" && m.label != "PS2 CPU speed" && m.label != "PS2 CPU cycle skip" && m.label != "GPU readbacks" && m.label != "Blending accuracy" && m.label != "Resolution" && m.label != "Player 1 buttons" && m.label != "Player 2 buttons" && m.label != "Player 3 buttons" && m.label != "Player 4 buttons" && m.label != "Reset buttons to standard" && m.label != "Multitap (players 3-4)")) && m.label != "Run-ahead" &&
                              (multitap || (m.label != "Player 3 buttons" && m.label != "Player 4 buttons")) && (adv || !contains(ADVANCED_MENU, m.label)) && catOf(m.label) == cat) kept.push_back(m);
     items = kept;
   }
@@ -2211,19 +2318,20 @@ static vector<SettingItem> settingsItems() {
       {"Download all box art and descriptions", [] { return vector<string>{boxart::status().running && boxArtRow == 1 ? boxArtProgress() : string("Press {A}")}; }, [] { return 0; },
        [](int) { if (settingsByA && !boxart::status().running) startBoxArt(true); }},
       {"On-screen Menu button", [] { return MENU_BUTTON_MODES; }, [] { return menuButtonMode; }, [](int v) { menuButtonMode = v; }},
+      {"Check for updates at start", [] { return OFF_ON; }, [] { return autoUpdateCheck != 0 ? 1 : 0; }, [](int v) { autoUpdateCheck = v; }},
       {"Updates", [] { return vector<string>{"Stable", "Preview"}; }, [] { return effectiveUpdateChannel(); },
        [](int v) { updateChannel = v;
                    showToast(v == 1 ? "Preview: new features as soon as they are ready; less tested" : "Stable: tested versions only", 3500); }},
       {"Check for updates", [] { return vector<string>{updateRowValue()}; }, [] { return 0; },
-       [](int) { if (!settingsByA) return; if (updater::check((updater::Channel)effectiveUpdateChannel())) { updateScreen = true; mode = "updating"; } }},
+       [](int) { if (!settingsByA) return; if (updater::check((updater::Channel)effectiveUpdateChannel())) { quietUpdateCheck = false; updateReturnMode = "settings"; updateScreen = true; mode = "updating"; } }},
       {"UI size", [] { return vector<string>{"Compact", "Normal"}; }, [] { return touchControls ? 1 : 0; }, [](int v) { touchControls = v != 0; ROW_H = touchControls ? 72 : 40; }},
       {"BIOS folder", [] { return vector<string>{biosDir.rfind("sdmc:", 0) == 0 ? biosDir.substr(5) : biosDir}; }, [] { return 0; }, [](int) { openFolderPicker(true); }},
-      {"Start PS2 BIOS", [] { return vector<string>{"Press {A}"}; }, [] { return 0; }, [](int) { if (settingsByA) startGame(Rom{"PS2 BIOS", ""}, true); }},
+      {"Start PS2 BIOS", [] { return vector<string>{"Press {A}"}; }, [] { return 0; }, [](int) { if (settingsByA) fadeStart([] { startGame(Rom{"PS2 BIOS", ""}, true); }); }},
       {"Memory cards", [] { return vector<string>{"Press {A}"}; }, [] { return 0; }, [](int) { if (settingsByA) openMemoryCards(); }},
       {"Resolution", [] { return RESOLUTIONS; }, [] { return ps2Resolution; }, [](int v) { ps2Resolution = v; }},
       {"Anti-aliasing", [] { return AA_MODES; }, [] { return aaMode; }, [](int v) { aaMode = v; }},
-      {"Widescreen hack", [] { return OFF_ON; }, [] { return widescreenHack ? 1 : 0; }, [](int v) { widescreenHack = v != 0; }},
-      {"Progressive Scan hack", [] { return OFF_ON; }, [] { return progressiveHack ? 1 : 0; }, [](int v) { progressiveHack = v != 0; }},
+      {"Force widescreen (where supported)", [] { return OFF_ON; }, [] { return widescreenHack ? 1 : 0; }, [](int v) { widescreenHack = v != 0; }},
+      {"Force progressive scan (where supported)", [] { return OFF_ON; }, [] { return progressiveHack ? 1 : 0; }, [](int v) { progressiveHack = v != 0; }},
       {"Emulated CPU speed (next start)", [] { return EE_SPEEDS; }, [] { return ps2EeSpeed; }, [](int v) { ps2EeSpeed = v; }},
       {"Emulated CPU cycle skip (next start)", [] { return CYCLE_SKIPS; }, [] { return ps2CycleSkip; }, [](int v) { ps2CycleSkip = v; }},
       {"Vibration", [] { return VIB_LEVELS; }, [] { return vibLevel; }, [](int v) { vibLevel = v; }},
@@ -2237,6 +2345,7 @@ static vector<SettingItem> settingsItems() {
        [](int) { if (!settingsByA) return; if (!resetMapArmed) { resetMapArmed = true; return; }
                  resetMapArmed = false; for (int pl = 0; pl < 4; pl++) resetPadMap(pl); saveSettings(); showToast("All players back on the standard layout", 2500); }},
       {"Switch 2 CPU clock (next start)", [] { return CPU_CLOCKS; }, [] { return cpuClock; }, [](int v) { cpuClock = v; }},
+      {"GPU clock", [] { return GPU_CLOCKS; }, [] { return gpuClock; }, [](int v) { gpuClock = v; }},
       {"Aspect", [] { return ASPECTS; }, [] { return aspectMode; }, [](int v) { aspectMode = v; }},
       {"Scale", [] { return SCALES; }, [] { return scaleMode; }, [](int v) { scaleMode = v; }},
       {"Overscan", [] { return CROPS; }, [] { return cropMode; }, [](int v) { cropMode = v; }},
@@ -2256,9 +2365,10 @@ static vector<SettingItem> settingsItems() {
       {"Rewind (hold ZL)", [] { return OFF_ON; }, [] { return rewindOn ? 1 : 0; }, [](int v) { rewindOn = v != 0; }},
       {"Fast-forward", [] { return FF_MODES; }, [] { return ffMode; }, [](int v) { ffMode = v; }},
       {"Fast-forward speed", [] { return FF_SPEEDS; }, [] { return ffSpeed; }, [](int v) { ffSpeed = v; }},
-      {"Auto-load save state", [] { return OFF_ON; }, [] { return autoLoadState ? 1 : 0; }, [](int v) { autoLoadState = v != 0; }},
+      {"Quick-resume save", [] { return OFF_ON; }, [] { return resumeOnQuit ? 1 : 0; }, [](int v) { resumeOnQuit = v != 0; }},
+      {"Auto-load Quick-resume save", [] { return OFF_ON; }, [] { return autoLoadState ? 1 : 0; }, [](int v) { autoLoadState = v != 0; }},
       {"Pause in menu", [] { return OFF_ON; }, [] { return pauseInMenu ? 1 : 0; }, [](int v) { pauseInMenu = v != 0; }},
-      {"Dim game in menu", [] { return OFF_ON; }, [] { return dimInMenu ? 1 : 0; }, [](int v) { dimInMenu = v != 0; }},
+      {"In-game menu background", [] { return MENU_BACKDROPS; }, [] { return menuBackdrop; }, [](int v) { menuBackdrop = v; }},
       {"Audio filter", [] { return FILTERS; }, [] { return audioFilter; }, [](int v) { audioFilter = v; }},
       {"Turbo speed", [] { return TURBO_RATES; }, [] { return turboRate; }, [](int v) { turboRate = v; }},
       {"Button mapping for", [] { return vector<string>{"Player 1", "Player 2"}; }, [] { return remapPlayer; }, [](int v) { remapPlayer = v; }},
@@ -2276,8 +2386,8 @@ static bool resetArmed = false;
 static const vector<string> SETTINGS_CATS = {"Emulation", "Picture", "Effects", "Controls", "Library", "App"};
 static int settingsCat = 0;  // settingsIndex -1: the cursor is on the category tabs
 static int settingsCatOf(const string& label) {
-  static const vector<string> EMU = {"Emulated CPU speed (next start)", "Emulated CPU cycle skip (next start)", "Switch 2 CPU clock (next start)", "Auto-load save state", "Audio buffer", "Frame delay (60 Hz)"};
-  static const vector<string> PIC = {"Resolution", "Aspect", "Scale", "Overscan", "Display", "Anti-aliasing", "Widescreen hack", "Progressive Scan hack"};
+  static const vector<string> EMU = {"Emulated CPU speed (next start)", "Emulated CPU cycle skip (next start)", "Switch 2 CPU clock (next start)", "GPU clock", "Quick-resume save", "Auto-load Quick-resume save", "Audio buffer", "Frame delay (60 Hz)"};
+  static const vector<string> PIC = {"Resolution", "Aspect", "Scale", "Overscan", "Display", "Anti-aliasing", "Force widescreen (where supported)", "Force progressive scan (where supported)"};
   static const vector<string> EFFECTS = {"Signal", "Shader", "Brightness boost", "Curvature", "Corner radius", "Corner softness", "Vignette", "Vignette size"};
   static const vector<string> CTL = {"Vibration", "Pair controllers", "Player 1 buttons", "Player 2 buttons", "Multitap (players 3-4)", "Player 3 buttons", "Player 4 buttons", "Reset button mapping"};
   static const vector<string> LIBRARY = {"ROM folder", "Game list view", "Game details panel", "Game names", "Download missing box art and descriptions", "Download all box art and descriptions"};
@@ -2313,12 +2423,45 @@ static vector<SettingItem> settingsFor(int cat, bool adv) {
   if (cat == 5) items.push_back({"Licences & credits", [] { return vector<string>{"Press {A}"}; }, [] { return 0; }, [](int) { if (settingsByA) openCredits(); }});
   if (cat == 5) items.push_back({"Version", [] { return vector<string>{"v" APP_VERSION}; }, [] { return 0; }, nullptr});  // shown, not changeable
   static const vector<string> libraryOrder = {"Game list view", "Game details panel", "Game names", "Download missing box art and descriptions", "Download all box art and descriptions", "ROM folder"};
-  static const vector<string> appOrder = {"Theme", "UI size", "Stats", "Memory cards", "Start PS2 BIOS", "BIOS folder", "On-screen Menu button", "Pause in menu", "Dim game in menu", "Advanced options", "Debug logging", "Reset all settings", "Licences & credits", "Updates", "Check for updates", "Version"};
+  static const vector<string> appOrder = {"Theme", "UI size", "Stats", "Memory cards", "Start PS2 BIOS", "BIOS folder", "On-screen Menu button", "Pause in menu", "In-game menu background", "Advanced options", "Debug logging", "Reset all settings", "Licences & credits", "Check for updates at start", "Updates", "Check for updates", "Version"};
   orderMenuItems(items, cat == 4 ? libraryOrder : cat == 5 ? appOrder : menuPriority(cat == 2 ? 1 : cat == 3 ? 2 : cat, true));
   return items;
 }
 
 #include "widgets.inc"  // (shared: sw2ui/source)
+// "Loading", over the black while a game loads, in the logo's lettering: it fades in, then a dot every third of a
+// second, the three held for two thirds, then none again; once the game is ready it fades out before the game fades
+// in. Drawn by the main loop, or by gfx's presenter while this thread is held up.
+static const double LOADING_FADE_MS = 200;
+static double loadingShownAt = 0, loadingOutAt = 0;
+static bool loadingWanted() { return fadeShown >= 1 && (fadeLoading || (running && fadeInStart < 0)); }
+static void drawLoadingText() {
+  static const char* const LOADING[] = {"Loading", "Loading.", "Loading..", "Loading...", "Loading..."};
+  const double now = nowMs();
+  if (!loadingShownAt) loadingShownAt = now;
+  const bool it = gfx::italic; gfx::italic = true;
+  const uint32_t c = C_TEXT;  // (a theme's dark text, as Light's, would not show on black: the dark themes' instead)
+  const bool dark = ((c >> 16 & 255) * 299 + (c >> 8 & 255) * 587 + (c & 255) * 114) / 1000 < 128;
+  const double in = now - loadingShownAt, dots = in - LOADING_FADE_MS;
+  const float a = (float)(std::min(1.0, in / LOADING_FADE_MS) * (loadingOutAt ? std::max(0.0, 1 - (now - loadingOutAt) / LOADING_FADE_MS) : 1.0));
+  textMid(LOADING[dots < 0 ? 0 : (int)(dots / (1000.0 / 3)) % 5], SCREEN_MARGIN * 2, gfx::UI_H - SCREEN_MARGIN * 2 - 40, 40, 26, col(dark ? THEMES[0].text : c, a), gfx::BOLD);
+  gfx::italic = it;
+}
+static void loadingDone() { loadingShownAt = loadingOutAt = 0; }
+// The game is ready: true while "Loading" is still fading out (it starts here).
+static bool loadingFadingOut() {
+  if (!loadingShownAt) return false;
+  const double now = nowMs();
+  if (!loadingOutAt) loadingOutAt = now;
+  return now - loadingOutAt < LOADING_FADE_MS;
+}
+// While this thread is held up with "Loading" on screen (the game's display opening, its save state loading), a
+// second thread keeps drawing it. Not with the OpenGL renderer: its core context shares the window.
+struct LoadingFrames {
+  bool on = false;
+  LoadingFrames() { on = loadingWanted() && !gfx::coreActive() && gfx::presenterStart(drawLoadingText, 4, 0x2A); }
+  ~LoadingFrames() { if (on) gfx::presenterStop(); }
+};
 #include "memcardsdraw.inc"
 #include "artpanel.inc"  // (shared: sw2ui/source)
 #include "browser.inc"  // (shared: sw2ui/source)
@@ -2459,7 +2602,7 @@ static void drawGame(bool dim) {
 }
 
 static void drawMenu() {
-  if (dimInMenu) gfx::rect(0, 0, gfx::UI_W, gfx::UI_H, gfx::Color{0, 0, 0, 0.6f});
+  if (!(menuHasTabs && (MENU_CATS[menuCat] == "Picture" || MENU_CATS[menuCat] == "Effects"))) drawMenuBackdrop();
   // The game list's and Settings' layout: accent-bar title, tabs, rows of ROW_H in a list box.
   // The tabbed menu is as wide as Settings and keeps one size (its largest category); other menus
   // (cheats) fit their rows.
@@ -2520,15 +2663,19 @@ static void drawMenu() {
 // One real (shown) SNES frame. With run-ahead, the real frame runs without
 // drawing (its audio kept) and a second emulator instance runs `ahead` frames
 // from it with the same input; the picture comes from that instance.
+static bool loadingFinish(const char** err) { LoadingFrames f; return ps2core_load_poll(err); }
 static bool emulateShown(int p, int p2, int ahead, bool keepAudio) {
   if (sw2ax_game_booted && sw2ax_game_booted()) bootedFrames++; else bootedFrames = 0;
   if (pendingLoadSlot && !stateLoadReady()) {
     if (++pendingLoadTries > 3600) { record("state: slot %d not loaded: the game had not started after 60 s", pendingLoadSlot); showToast("State load failed"); pendingLoadSlot = 0; }
   } else if (pendingLoadSlot) {
-    if (C->state_load(pendingLoadSize)) {
+    bool loaded; { LoadingFrames f; loaded = C->state_load(pendingLoadSize); }
+    if (loaded) {
       C->audio_reset();
       record("state: slot %d loaded after %d frames", pendingLoadSlot, pendingLoadTries);
-      showToast("Loaded slot " + std::to_string(pendingLoadSlot));
+      if (loadedAt) { record("booted to the save state in %.0f ms", nowMs() - loadedAt); loadedAt = 0; }
+      blackAfterLoad = 8; blackGameFrames = 3; blackLimit = nowMs() + 3000;  // (the fade in waits for the loaded game's own frames)
+      if (sw2_game_frame_intervals) { float iv[64]; while (sw2_game_frame_intervals(&blackFrameSeq, iv, 64) == 64) {} }  // (from now)
       pendingLoadSlot = 0;
       if (autoTest && autoAwaitingState) {
         autoActivityNext = 0;  // refresh during warmup, away from the measured window
@@ -2572,6 +2719,9 @@ static bool emulateShown(int p, int p2, int ahead, bool keepAudio) {
   C->set_audio_discard(0);
   int n = C->audio_take();
   audioInCount += n;
+  // Booting towards a save state (behind black), or while the screen fades out over the start: silence, so the
+  // boot's sounds aren't heard; zeros rather than nothing, so the audio keeps its timing.
+  if (n && (pendingLoadSlot || fadeCover) && !autoTest) memset(C->audio(), 0, (size_t)n * 2 * sizeof(int16_t));
   if (n && keepAudio) audio::push(C->audio(), n);
   if (ok && ahead > 0 && C->runahead(p, p2, ahead) < 0) { C->reconvert(); }
   return ok;
@@ -2660,7 +2810,7 @@ static void runFrame(u64 bits, u64 bits2, bool behindMenu) {
     bool ok;
     if (last) ok = emulateShown(p, p2, fastForward || unthrottled ? 0 : runAhead, !fastForward && !unthrottled);
     else { C->set_audio_discard(1); ok = C->frame(p, p2, 0) >= 0; C->audio_take(); C->set_audio_discard(0); }
-    if (!ok) { quitGame(); showMessage("Something went wrong:\nEmulation stopped.", [] { mode = "browser"; }); return; }
+    if (!ok) { quitGame(false); showMessage("Something went wrong:\nEmulation stopped.", [] { mode = "browser"; }); return; }
     emuCount++;
     if (autoTest && !autoAwaitingState) autoMeasuredFrames++;
     // Rewind history: every frame.
@@ -2827,7 +2977,7 @@ static void updateStats(double t) {
     if (gpu >= 0) snprintf(gpuS, sizeof gpuS, "%d%% (%.1f ms)", (int)lround(100 * gpu / tickMs), gpu); else snprintf(gpuS, sizeof gpuS, "n/a");
     // Players see the game's frame rate and the load; test runs also log the emulator's own rate
     // and the display's average and 1% low (tests/ read them from log.txt).
-    if (autoTest && !autoPlayerStats) snprintf(buf, sizeof buf, "Game %.0f fps   Emu %.1f fps   Video avg %.1f fps   1%% low %.1f fps   CPU %s   GPU %s   %s", gameFps, emuFps, avg, low, cpuS, gpuS, dispLabel().c_str());
+    if (autoTest && !autoPlayerStats) snprintf(buf, sizeof buf, "Game %.0f fps   Emu %.1f fps   Video avg %.1f fps   1%% low %.1f fps   CPU %s   GPU %s   core GPU %.1f ms   %s", gameFps, emuFps, avg, low, cpuS, gpuS, sw2ax_gpu_ms ? sw2ax_gpu_ms() : -1.0f, dispLabel().c_str());
     else snprintf(buf, sizeof buf, "Game %.0f fps   CPU %s   GPU %s   %s", gameFps, cpuS, gpuS, dispLabel().c_str());
   }
   // The log: test runs get every second in detail (tests/ read it); players a short line every
@@ -3119,11 +3269,20 @@ static int autoShaderPrev = -1;  // the player's shader while a test run overrid
 static int autoAudioBufferDefault = 1;
 static int autoDisplayDefault = 1;
 static int autoFrameDelayDefault = 0;
+static void runStress(double seconds, double telemetrySec, double idleSec);
 static bool autoStartRun() {
   const Json* runs = autoJson.get("runs");
   Json one = Json::object();
   const Json* j = runs && runs->isArr() ? (autoRun < (int)runs->a.size() ? &runs->a[autoRun] : nullptr) : (autoRun == 0 ? &one : nullptr);
   if (!j) return false;
+  if (const Json* st = j->get("stress")) if (st->isNum() && st->n > 0) {  // CPU and GPU load, no game (stress.cpp)
+    const Json* tl = j->get("telemetry");
+    const Json* idle = j->get("idle");
+    runStress(st->n, tl && tl->isNum() ? tl->n : 60, idle && idle->isNum() ? idle->n : 0);
+    record("autotest: run %d done", autoRun);
+    autoRun++;
+    return autoStartRun();
+  }
   const Json* fixed = j->get("fixedSettings");
   autoFixedSettings = fixed && fixed->isBool() && fixed->b;
   autoCycleSkip = pick(j->get("cycleSkip"), CYCLE_SKIPS.size(), 0);
@@ -3170,7 +3329,7 @@ static bool autoStartRun() {
   ps2Fpu = pick(j->get("fpu"), FPU_MODES.size(), 0);
   { const Json* rb = j->get("readback"); autoReadback = rb && rb->isNum() ? (int)rb->n : autoFixedSettings ? 0 : -1; }
   cpuClock = pick(j->get("clock"), CPU_CLOCKS.size(), 2);  // 0 normal, 1 boost mode, 2 maximum
-  gpuClock = pick(j->get("gpu"), GPU_CLOCKS.size(), 0);
+  { const Json* gk = j->get("gpu"); gpuClock = gk && gk->isNum() && gk->n >= 1 ? 2 : gk && gk->isStr() && gk->s == "auto" ? 0 : 1; }  // tests: 0 Normal, 1 Maximum, "auto"
   if (&sw2_prof_gs) { const Json* pg = j->get("profgs"); const Json* pi = j->get("profiop"); profLongSlices = pi && pi->isStr() && pi->s == "long"; if (&sw2_iop_slice_diag) { const Json* sd = j->get("iopSliceDiag"); sw2_iop_slice_diag = profLongSlices || (sd && sd->isBool() && sd->b); } sw2_prof_gs = (pi && ((pi->isBool() && pi->b) || profLongSlices)) ? 2 : pg && pg->isBool() && pg->b; }
   const Json* gsSpin = j->get("gsSpinWait");
   if (&sw2_gs_spin_wait) sw2_gs_spin_wait = gsSpin && gsSpin->isBool() && gsSpin->b;
@@ -3197,6 +3356,8 @@ static bool autoStartRun() {
   if (&sw2_iop_lag) { const Json* il = j->get("ioplag"); sw2_iop_lag = il && il->isNum() ? (int)il->n : 98304; }
   { const Json* vi = j->get("vu0Instant"); autoVu0Instant = vi && vi->isNum() ? std::max(0, (int)vi->n) : -1; }
   { const Json* pr = j->get("progressive"); autoProgressive = pr && pr->isBool() && pr->b; }
+  { const Json* tl = j->get("telemetry"); autoTelemetrySec = tl && tl->isNum() ? tl->n : 0; autoTelemetryNext = 0;
+    if (autoTelemetrySec > 0) remove((string(DATA_DIR) + "/telemetry.txt").c_str()); }
   autoAa = pick(j->get("aa"), AA_MODES.size(), 0);
   if (&sw2_mcd_ram_copy) { const Json* mc = j->get("mcdRamCopy"); sw2_mcd_ram_copy = !(mc && mc->isBool() && !mc->b); }
   { const Json* un = j->get("unthrottled"); autoUnthrottled = un && un->isBool() && un->b; }
@@ -3368,6 +3529,7 @@ static std::function<void(int)> flingDrag;  // a swipe's scroll going on after t
 static float flingV = 0, flingAcc = 0;
 #include "touch.inc"  // (shared: sw2ui/source)
 static void handleUi(u64 bits) {
+  if (fadeBusy()) { touchPress = 0; touchUp = touchDown = false; return; }  // (fading to black: buttons wait)
   Nav ev = navEvents(bits);
   if (ev.up || ev.down || (ev.pressed & (B_A | B_B | B_LEFT | B_RIGHT | B_L | B_R))) touchScrolled = false;
   if (ev.up || ev.down || ev.pressed) stopFling();  // a button stops a swipe's scroll
@@ -3701,12 +3863,303 @@ static void installUpdate() {
   if (envHasNextLoad() && R_SUCCEEDED(envSetNextLoad(appSelfPath.c_str(), ("\"" + appSelfPath + "\"").c_str()))) quitApp = true;  // starts again, updated
   else quitApp = true;  // (no homebrew loader to restart it: the player starts it again)
 }
+// Check for updates at start (on by default): a quiet check at each start, with internet.
+static bool updateStartPending = true;
+static void startQuietUpdateCheck() {
+  if (!internetConnected()) return;
+  quietUpdateCheck = true; updateReturnMode = "browser";
+  if (!updater::check((updater::Channel)effectiveUpdateChannel())) quietUpdateCheck = false;
+}
+static void maybeStartUpdateCheck() { if (autoUpdateCheck != 0) startQuietUpdateCheck(); }  // (on unless turned off)
+// Tests ("telemetry": seconds): the clocks, the temperatures (SoC and board), the battery and the speed, logged
+// every so often during a run (thermal and power-limit checks).
+extern "C" float sw2ax_speed(void) __attribute__((weak));
+// This app may not open ts, tc or psm itself (SM: 0x1015, not allowed). kaiHEN lends an SM session with
+// fs's identity, which may: the services are then used by command number (SM is TIPC, command 1 GetService).
+static Result henSmService(const char* name, Service* out) {
+  static Handle sm = INVALID_HANDLE;
+  static Result smRc = MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+  static bool tried = false;
+  if (!tried) {
+    tried = true;
+    Service ro, hen;
+    smRc = kaihenGetRoSession(&ro);  // (hbloader's; not ours to close)
+    if (R_SUCCEEDED(smRc)) smRc = kaihenOpenHomebrewSession(&ro, &hen);
+    if (R_SUCCEEDED(smRc)) { smRc = henGetServiceManager(&hen, &sm); serviceClose(&hen); }
+  }
+  if (R_FAILED(smRc)) return smRc;
+  TipcService tsm = {sm};
+  const SmServiceName n = smEncodeName(name);
+  Handle h = INVALID_HANDLE;
+  const Result rc = tipcDispatchIn(&tsm, 1, n, .out_handle_attrs = {SfOutHandleAttr_HipcMove}, .out_handles = &h);
+  if (R_SUCCEEDED(rc)) serviceCreate(out, h);
+  return rc;
+}
+// Power: Switch 1 had INA226 monitors on its supply rails and a MAX17050 battery gauge, read
+// through i2c. Which of them a Switch 2 has is not known: the first reading logs what each answers.
+static int i2cState = 0;  // 0 not tried, 1 our own session, 2 kaiHEN's, -1 none
+static Result i2cOwnRc = 0, i2cHenRc = 0;
+static bool i2cReady() {
+  if (i2cState) return i2cState > 0;
+  if (R_SUCCEEDED(i2cOwnRc = i2cInitialize())) { i2cState = 1; return true; }
+  Service srv;  // (libnx's i2c calls then use kaiHEN's session)
+  if (R_SUCCEEDED(i2cHenRc = henSmService("i2c", &srv))) { *i2cGetServiceSession() = srv; i2cState = 2; return true; }
+  i2cState = -1; return false;
+}
+// How a device session is asked for: 0 libnx's (OpenSession2 by device code), 1 IManager 1
+// OpenSession by device number (the older command; tried when the first closes the session).
+static int i2cOpenCmd = 0;
+static Result i2cOpen(I2cDevice dev, I2cSession* ses) {
+  if (i2cOpenCmd == 0) return i2cOpenSession(ses, dev);
+  const u32 d = dev;
+  return serviceDispatchIn(i2cGetServiceSession(), 1, d, .out_num_objects = 1, .out_objects = &ses->s);
+}
+static Result i2cRead16(I2cDevice dev, u8 reg, u16& out, bool msbFirst) {
+  I2cSession ses;
+  Result rc = i2cOpen(dev, &ses);
+  if (R_FAILED(rc)) return rc;
+  u8 b[2] = {};
+  rc = i2csessionSendAuto(&ses, &reg, 1, I2cTransactionOption_Start);
+  if (R_SUCCEEDED(rc)) rc = i2csessionReceiveAuto(&ses, b, 2, I2cTransactionOption_All);
+  i2csessionClose(&ses);
+  out = msbFirst ? (u16)(b[0] << 8 | b[1]) : (u16)(b[1] << 8 | b[0]);
+  return rc;
+}
+struct PowerRail { I2cDevice dev; const char* name; bool ok; };
+static PowerRail powerRails[] = {
+  {I2cDevice_Ina226VsysCpuDs, "CPU", false}, {I2cDevice_Ina226VsysGpuDs, "GPU", false}, {I2cDevice_Ina226VsysAp, "SoC", false},
+  {I2cDevice_Ina226VsysCore, "core", false}, {I2cDevice_Ina226VsysDdrDs, "DDR", false}, {I2cDevice_Ina226Soc1V8, "SoC 1.8 V", false},
+  {I2cDevice_Ina226Vdd15v0Hb, "15 V", false}, {I2cDevice_Ina226VsysBlDs, "backlight", false}, {I2cDevice_Ina226Lpddr1V8, "LPDDR 1.8 V", false},
+  {I2cDevice_Ina226Reg1V32, "1.32 V", false}, {I2cDevice_Ina226Vdd3V3Sys, "3.3 V", false}, {I2cDevice_Ina226VddDdr0V6, "DDR 0.6 V", false}};
+static bool batteryGaugeOk = false;
+static string powerText() {
+  static bool probed = false;
+  if (!i2cReady()) return "power: no i2c";
+  if (!probed) {  // once a run: what each device answers (INA226: maker 0x5449, die 0x2260)
+    probed = true;
+    record("power probe: i2c %s (own rc 0x%x, kaiHEN rc 0x%x)", i2cState == 1 ? "own session" : "kaiHEN's session", i2cOwnRc, i2cHenRc);
+    {  // the session closed (0xf601) on the first request: a fresh one, and the older command
+      u16 m = 0; const Result rc = i2cRead16(powerRails[0].dev, 0xFE, m, true);
+      if (rc == 0xf601) {
+        Service* g = i2cGetServiceSession(); serviceClose(g); memset(g, 0, sizeof *g);
+        Service srv;
+        if (i2cState == 2 && R_SUCCEEDED(henSmService("i2c", &srv))) { *g = srv; i2cOpenCmd = 1; record("power probe: OpenSession2 closed the session; trying OpenSession (command 1)"); }
+        else { i2cState = -1; return "power: i2c session closed"; }
+      }
+    }
+    for (auto& r : powerRails) {
+      u16 maker = 0, die = 0, cfg = 0, cal = 0;
+      const Result rc = i2cRead16(r.dev, 0xFE, maker, true);
+      if (R_SUCCEEDED(rc)) { i2cRead16(r.dev, 0xFF, die, true); i2cRead16(r.dev, 0x00, cfg, true); i2cRead16(r.dev, 0x05, cal, true); }
+      r.ok = R_SUCCEEDED(rc) && maker == 0x5449;
+      record("power probe: %s (device %d): rc 0x%x, maker 0x%04x, die 0x%04x, config 0x%04x, calibration 0x%04x", r.name, (int)r.dev, rc, maker, die, cfg, cal);
+    }
+    u16 name = 0, v = 0, c = 0;
+    const Result rc = i2cRead16(I2cDevice_Max17050, 0x21, name, false);
+    if (R_SUCCEEDED(rc)) { i2cRead16(I2cDevice_Max17050, 0x09, v, false); i2cRead16(I2cDevice_Max17050, 0x0A, c, false); }
+    batteryGaugeOk = R_SUCCEEDED(rc);
+    record("power probe: battery gauge (MAX17050): rc 0x%x, name 0x%04x, VCELL 0x%04x, current 0x%04x", rc, name, v, c);
+  }
+  string out = "power:";
+  for (auto& r : powerRails) {
+    if (!r.ok) continue;
+    u16 shunt = 0, bus = 0, pw = 0, cur = 0;
+    if (R_FAILED(i2cRead16(r.dev, 0x01, shunt, true)) || R_FAILED(i2cRead16(r.dev, 0x02, bus, true))) continue;
+    i2cRead16(r.dev, 0x03, pw, true); i2cRead16(r.dev, 0x04, cur, true);
+    char b[120];  // shunt 2.5 uV and bus 1.25 mV a step; power and current in the units the system calibrated
+    snprintf(b, sizeof b, " %s %.3f V shunt %.1f uV (power reg %u, current reg %d);", r.name, bus * 0.00125, (s16)shunt * 2.5, pw, (s16)cur);
+    out += b;
+  }
+  if (batteryGaugeOk) {
+    u16 v = 0, c = 0, ca = 0;
+    if (R_SUCCEEDED(i2cRead16(I2cDevice_Max17050, 0x09, v, false)) && R_SUCCEEDED(i2cRead16(I2cDevice_Max17050, 0x0A, c, false))) {
+      i2cRead16(I2cDevice_Max17050, 0x0B, ca, false);
+      // (Switch 1's 5 milliohm sense resistor: 0.3125 mA a step; VCELL 0.078125 mV a step)
+      const double mv = v * 0.078125, ma = (s16)c * 0.3125, maAvg = (s16)ca * 0.3125;
+      char b[160];
+      snprintf(b, sizeof b, " battery %.0f mV, %.0f mA (average %.0f mA), %.2f W", mv, ma, maAvg, mv * ma / 1e6);
+      out += b;
+    }
+  }
+  return out == "power:" ? "power: no readings" : out;
+}
+static string telemetryExtra;  // (the stress test's GPU figures)
+static void logTelemetry() {
+  u32 cpu = 0, gpu = 0, mem = 0;
+  if (R_SUCCEEDED(clkrstInitialize())) {
+    ClkrstSession ses;
+    if (R_SUCCEEDED(clkrstOpenSession(&ses, PcvModuleId_CpuBus, 3))) { clkrstGetClockRate(&ses, &cpu); clkrstCloseSession(&ses); }
+    if (R_SUCCEEDED(clkrstOpenSession(&ses, PcvModuleId_GPU, 3))) { clkrstGetClockRate(&ses, &gpu); clkrstCloseSession(&ses); }
+    if (R_SUCCEEDED(clkrstOpenSession(&ses, PcvModuleId_EMC, 3))) { clkrstGetClockRate(&ses, &mem); clkrstCloseSession(&ses); }
+    clkrstExit();
+  }
+  float temp[2] = {-1, -1}, skin = -1;
+  static bool rcLogged = false;  // (once a run: why a reading is missing)
+  const Result rts = tsInitialize();
+  if (R_SUCCEEDED(rts)) {
+    const u32 codes[2] = {TsDeviceCode_LocationExternal, TsDeviceCode_LocationInternal};  // SoC, board
+    for (int i = 0; i < 2; i++) {
+      TsSession ts;
+      if (R_SUCCEEDED(tsOpenSession(&ts, codes[i]))) { float t = 0; if (R_SUCCEEDED(tsSessionGetTemperature(&ts, &t))) temp[i] = t; tsSessionClose(&ts); }
+      if (temp[i] < 0) { s32 t = 0; if (R_SUCCEEDED(tsGetTemperature(i == 0 ? TsLocation_External : TsLocation_Internal, &t))) temp[i] = (float)t; }
+    }
+    tsExit();
+  }
+  Result hts = 0, htsGet = 0, htc = 0, hpsm = 0;  // (kaiHEN's SM, when ours is refused)
+  Service srv;
+  if (R_FAILED(rts) && R_SUCCEEDED(hts = henSmService("ts", &srv))) {
+    const u32 codes[2] = {TsDeviceCode_LocationExternal, TsDeviceCode_LocationInternal};
+    for (int i = 0; i < 2; i++) {
+      Service ses;  // ITemperatureManager 4 OpenSession(device code) -> ISession 4 GetTemperature (float)
+      htsGet = serviceDispatchIn(&srv, 4, codes[i], .out_num_objects = 1, .out_objects = &ses);
+      if (R_SUCCEEDED(htsGet)) { float t = 0; if (R_SUCCEEDED(htsGet = serviceDispatchOut(&ses, 4, t))) temp[i] = t; serviceClose(&ses); }
+    }
+    serviceClose(&srv);
+  }
+  const Result rtc = tcInitialize();
+  Result rskin = rtc;
+  if (R_SUCCEEDED(rtc)) { s32 mc = 0; rskin = tcGetSkinTemperatureMilliC(&mc); if (R_SUCCEEDED(rskin)) skin = mc / 1000.0f; tcExit(); }
+  else if (R_SUCCEEDED(htc = henSmService("tc", &srv))) {  // 3 GetSkinTemperatureMilliC
+    s32 mc = 0; if (R_SUCCEEDED(rskin = serviceDispatchOut(&srv, 3, mc))) skin = mc / 1000.0f;
+    serviceClose(&srv);
+  }
+  u32 charge = 0; PsmChargerType charger = PsmChargerType_Unconnected; bool psmOk = false;
+  const Result rpsm = psmInitialize();
+  PsmBatteryChargeInfoFields bi{}; Result rbi = -1;
+  if (R_SUCCEEDED(rpsm)) { psmOk = R_SUCCEEDED(psmGetBatteryChargePercentage(&charge)); psmGetChargerType(&charger); rbi = psmGetBatteryChargeInfoFields(&bi); psmExit(); }
+  else if (R_SUCCEEDED(hpsm = henSmService("psm", &srv))) {  // 0 GetBatteryChargePercentage, 1 GetChargerType, 17 GetBatteryChargeInfoFields
+    psmOk = R_SUCCEEDED(serviceDispatchOut(&srv, 0, charge));
+    u32 ct = 0; if (R_SUCCEEDED(serviceDispatchOut(&srv, 1, ct))) charger = (PsmChargerType)ct;
+    rbi = serviceDispatchOut(&srv, 17, bi);
+    serviceClose(&srv);
+  }
+  // Whole-console power from the battery: charge used (1/1000 of a per cent a step) x capacity x voltage,
+  // over the time since the last reading. Capacity: Switch 2's 5220 mAh, scaled by the battery's age.
+  static double lastBiMs = 0; static u32 lastPcm = 0;
+  char drain[120] = "";
+  if (R_SUCCEEDED(rbi)) {
+    const double nowT = nowMs();
+    if (lastBiMs > 0 && charger == PsmChargerType_Unconnected && bi.battery_charge_percentage <= lastPcm) {
+      const double usedAh = (lastPcm - bi.battery_charge_percentage) / 100000.0 * 5.22 * (bi.battery_age_percentage ? bi.battery_age_percentage / 100000.0 : 1.0);
+      const double hours = (nowT - lastBiMs) / 3600000.0;
+      snprintf(drain, sizeof drain, ", console power %.2f W (%.3f%% -> %.3f%%, %u mV)", usedAh * bi.battery_charge_milli_voltage / 1000.0 / hours,
+               lastPcm / 1000.0, bi.battery_charge_percentage / 1000.0, bi.battery_charge_milli_voltage);
+    } else snprintf(drain, sizeof drain, ", battery %.3f%%, %u mV, age %.1f%%", bi.battery_charge_percentage / 1000.0, bi.battery_charge_milli_voltage, bi.battery_age_percentage / 1000.0);
+    lastBiMs = nowT; lastPcm = bi.battery_charge_percentage;
+  } else snprintf(drain, sizeof drain, ", charge info rc 0x%x", rbi);
+  // Fan: the level it is set to (0 to 1), read only (IManager 0 OpenController(device code) -> IController
+  // 2 GetRotationSpeedLevel; never 0, which sets it).
+  float fan = -1;
+  Result rfan = fanInitialize(), hfan = 0, rfanGet = 0;
+  if (R_SUCCEEDED(rfan)) {
+    FanController fc;
+    if (R_SUCCEEDED(rfanGet = fanOpenController(&fc, 0x3D000001))) { float l = 0; if (R_SUCCEEDED(rfanGet = fanControllerGetRotationSpeedLevel(&fc, &l))) fan = l; fanControllerClose(&fc); }
+    fanExit();
+  } else if (R_SUCCEEDED(hfan = henSmService("fan", &srv))) {
+    Service fc; const u32 fanCode = 0x3D000001;
+    if (R_SUCCEEDED(rfanGet = serviceDispatchIn(&srv, 0, fanCode, .out_num_objects = 1, .out_objects = &fc))) {
+      float l = 0; if (R_SUCCEEDED(rfanGet = serviceDispatchOut(&fc, 2, l))) fan = l;
+      serviceClose(&fc);
+    }
+    serviceClose(&srv);
+  }
+  if (!rcLogged) {  // (once a run: why a reading is missing; also in telemetry.txt)
+    rcLogged = true; char rc[300];
+    snprintf(rc, sizeof rc, "services: ts rc 0x%x, tc rc 0x%x (skin rc 0x%x), psm rc 0x%x; through kaiHEN's SM: ts 0x%x (read 0x%x), tc 0x%x, psm 0x%x; fan rc 0x%x, kaiHEN 0x%x, read 0x%x",
+             rts, rtc, rskin, rpsm, hts, htsGet, htc, hpsm, rfan, hfan, rfanGet);
+    record("telemetry %s", rc);
+    if (FILE* f = fopen((string(DATA_DIR) + "/telemetry.txt").c_str(), "a")) { fputs(rc, f); fputc('\n', f); fclose(f); }
+  }
+  const double mins = (nowMs() - autoTelemetryStart) / 60000.0;
+  const string power = powerText();
+  char line[1600];
+  snprintf(line, sizeof line, "%.1f min: CPU %u MHz, GPU %u MHz, memory %u MHz | SoC %.1f C, board %.1f C, skin %.1f C, fan %.0f%% | battery %s%u%%, %s%s | speed %.0f%%, core GPU %.1f ms",
+           mins, cpu / 1000000, gpu / 1000000, mem / 1000000, temp[0], temp[1], skin, fan >= 0 ? fan * 100 : -1.0f, psmOk ? "" : "?", charge,
+           charger == PsmChargerType_Unconnected ? "on battery" : charger == PsmChargerType_EnoughPower ? "charging (dock or full power)" : "charging (low power)", drain,
+           sw2ax_speed ? sw2ax_speed() : -1.0f, sw2ax_gpu_ms ? sw2ax_gpu_ms() : -1.0f);
+  snprintf(line + strlen(line), sizeof line - strlen(line), "%s | %s", telemetryExtra.c_str(), power.c_str());
+  if (FILE* f = fopen((string(DATA_DIR) + "/telemetry.txt").c_str(), "a")) { fputs(line, f); fputc('\n', f); fclose(f); }  // (readable during the run)
+  record("telemetry %s", line);
+}
+// The stress test: every core of the app and the GPU busy for the time asked, both clocks at their
+// maximum, telemetry every telemetrySec. + stops it early.
+static void runStress(double seconds, double telemetrySec, double idleSec) {
+  string err;
+  if (!stress::start(err)) { record("stress: %s", err.c_str()); return; }
+  const int cpuWas = cpuClock, gpuWas = gpuClock;
+  cpuClock = 2; applySwitchClock();
+  gpuClock = 2; applyGpuClock(true);
+  record("stress: %.0f s idle (for comparison), then %.0f s of load; GPU shader kept at 40-60 ms a frame", idleSec, seconds);
+  bool loaded = idleSec <= 0;
+  if (loaded) { stress::startCpu(); record("stress: load on: %d CPU threads (last failure rc 0x%x)", stress::cpuThreads(), stress::threadError()); }
+  autoTelemetrySec = telemetrySec > 0 ? telemetrySec : 60;
+  autoTelemetryStart = autoTelemetryNext = nowMs();
+  remove((string(DATA_DIR) + "/telemetry.txt").c_str());
+  int iters = 64;
+  const double t0 = nowMs();
+  double lastAdjust = t0, lastFrame = t0, frameMs = 16.7;
+  double gpuSum = 0, frameSum = 0;  // since the last reading: GPU busy share = GPU time / frame time
+  while (appletMainLoop() && nowMs() - t0 < (idleSec + seconds) * 1000) {
+    if (!loaded && nowMs() - t0 >= idleSec * 1000) {
+      loaded = true; stress::startCpu(); stress::cpuShare();
+      record("stress: load on: %d CPU threads (last failure rc 0x%x)", stress::cpuThreads(), stress::threadError());
+    }
+    if (padStates[0]) { padUpdate(padStates[0]); if (padGetButtons(padStates[0]) & HidNpadButton_Plus) { record("stress: stopped with +"); break; } }
+    gfx::beginFrame(gfx::rgb(0x000000));
+    if (loaded) stress::draw(iters, (float)((nowMs() - t0) / 1000));
+    const double g = gfx::gpuMs();
+    char b[200];
+    const int left = (int)(idleSec + seconds - (nowMs() - t0) / 1000);
+    if (loaded) snprintf(b, sizeof b, "Stress test: %d s left (+ stops it). CPU threads %d, GPU %.1f ms a frame (shader %d)", left, stress::cpuThreads(), g > 0 ? g : frameMs, iters);
+    else snprintf(b, sizeof b, "Stress test: idle for comparison, %d s left (+ stops it)", left);
+    gfx::text(b, 40, 40, 28, gfx::rgb(0xFFFFFF));
+    gfx::endFrame();
+    const double now = nowMs();
+    frameMs = frameMs * 0.9 + (now - lastFrame) * 0.1;
+    if (g > 0) { gpuSum += g; frameSum += now - lastFrame; }
+    lastFrame = now;
+    if (loaded && now - lastAdjust > 500) {  // GPU never idle: a frame takes 40-60 ms (60 fps would be 16.7)
+      lastAdjust = now;
+      const double f = g > 0 ? g : frameMs;
+      if (f < 40) iters = std::min(iters + iters / 4 + 1, 1 << 20);
+      else if (f > 60) iters = std::max(iters - iters / 5, 1);
+    }
+    if (now >= autoTelemetryNext) {
+      char e[200];
+      if (!loaded) snprintf(e, sizeof e, " | idle: GPU %.0f%% busy", frameSum > 0 ? 100 * gpuSum / frameSum : -1.0);
+      else snprintf(e, sizeof e, " | stress: CPU %d threads, %.0f%% of their cores; GPU %.0f%% busy, %.1f ms a frame, shader %d",
+                    stress::cpuThreads(), stress::cpuShare(), frameSum > 0 ? std::min(100.0, 100 * gpuSum / frameSum) : -1.0, g > 0 ? g : frameMs, iters);
+      gpuSum = frameSum = 0;
+      telemetryExtra = e;
+      logTelemetry();
+      autoTelemetryNext += autoTelemetrySec * 1000;
+    }
+  }
+  stress::finish();
+  telemetryExtra.clear(); autoTelemetrySec = 0;
+  gpuClock = gpuWas; applyGpuClock(false);
+  cpuClock = cpuWas; applySwitchClock();
+  record("stress: done");
+}
 static void pollUpdater() {
   static updater::Phase shown = updater::IDLE;
   const updater::Status u = updater::status();
   if (u.phase == shown) return;
   if (running || (mode != "settings" && mode != "browser" && mode != "updating")) return;  // (asks in the menus, never over a game)
   shown = u.phase;
+  if (quietUpdateCheck) {  // the check at start: silent unless a version not offered before is out
+    if (u.phase == updater::CHECKING) return;
+    quietUpdateCheck = false;
+    if (u.phase == updater::CHECKED && u.compare > 0 && u.hasAsset && u.latestVersion != updateAnnounced && !running && mode == "browser") {
+      updateAnnounced = u.latestVersion; saveSettings();
+      record("update: offered %s at start (running %s)", u.latestVersion.c_str(), APP_VERSION);
+      updateReturnMode = "browser"; updateScreen = true;
+      const string mb = std::to_string((int)((u.size + 524288) / 1048576)) + " MB";
+      showQuestion("Version " + updater::friendlyVersion(u.latestVersion) + " of SW2PS2 is available (you have " + updater::friendlyVersion(APP_VERSION) + ").\n\nDownload it now? It is " + mb + ".",
+                   "Download", "Not now", [] { if (updater::download()) mode = "updating"; else leaveUpdate(); }, [] { updater::reset(); leaveUpdate(); });
+    } else { updater::reset(); shown = updater::IDLE; }
+    return;
+  }
   const string have = updater::friendlyVersion(APP_VERSION), latest = updater::friendlyVersion(u.latestVersion);
   const string ch = channelName(effectiveUpdateChannel());
   if (u.phase == updater::FAILED) { record("update: %s", u.message.c_str()); showMessage(u.message, [] { updater::reset(); leaveUpdate(); }); }
@@ -3727,6 +4180,13 @@ static void pollUpdater() {
   } else if (u.phase == updater::IDLE) shown = updater::IDLE;
 }
 
+static PanelFade menuFade, settingsFade;  // (fade.inc)
+// Settings over the game list, blurred and dark behind, at its fade's opacity.
+static void drawSettingsFaded() {
+  const size_t h0 = hits.size();
+  gfx::opacity = settingsFade.alpha(); gfx::blurBackdrop(0.45f); drawSettings(); gfx::opacity = 1;
+  if (mode != "settings") hits.resize(h0);  // (closed: its touch targets went with it)
+}
 int main(int argc, char** argv) {
   romfsInit();
   mkdir("sdmc:/switch", 0777); mkdir(DATA_DIR, 0777);
@@ -3863,7 +4323,7 @@ int main(int argc, char** argv) {
       if (!quitApp) {
         const Json* rp = autoJson.get("repeat"); const Json* ag = autoJson.get("agent");
         if (!(rp && rp->isBool() && rp->b)) { remove((string(DATA_DIR) + "/autotest.done.json").c_str()); rename(path.c_str(), (string(DATA_DIR) + "/autotest.done.json").c_str()); }
-        autoTest = true; autoRun = 0; autoAgent = ag && ag->isBool() && ag->b;
+        autoTest = true; fadeOff = true; autoRun = 0; autoAgent = ag && ag->isBool() && ag->b;
         // Periodic appletReportUserIsActive is opt-in ("activity": true): every 45 s over a few minutes
         // it made the next program loaded into this process crash before its first line (2026-11-25).
         { const Json* ac = autoJson.get("activity"); autoNoActivity = !(ac && ac->isBool() && ac->b); }
@@ -3873,7 +4333,15 @@ int main(int argc, char** argv) {
         if (const Json* pr = autoJson.get("clockProbe")) if (pr->isBool() && pr->b) probeClocks();
         record("autotest: running as '%s'%s; iteration %s; built %s %s; next-load %s", self.c_str(), autoAgent ? " (agent)" : "", SW2_ITERATION_ID, __DATE__, __TIME__, envHasNextLoad() ? "available" : "unavailable");
         if (autoAgent) writeText(string(DATA_DIR) + "/autotest.started", self + "\n" + SW2_ITERATION_ID + "\n" + __DATE__ + " " + __TIME__ + "\n");
-        if (!autoStartRun()) { if (autoAgent) autoWaiting = true; else quitApp = true; }
+        if (!autoStartRun()) {
+          if (autoAgent && autoRun > 0) {  // runs that finish inside autoStartRun (stress): the agent's marker, as after a game
+            record("autotest: all done");
+            if (logFile) { fclose(logFile); logFile = nullptr; }
+            const Json* testId = autoJson.get("testId");
+            writeText(string(DATA_DIR) + "/autotest.finished", (testId && testId->isStr() ? "done " + testId->s : string("done")) + " reuse-log\n");
+          }
+          if (autoAgent) autoWaiting = true; else quitApp = true;
+        }
       }
     }
   }
@@ -3893,6 +4361,24 @@ int main(int argc, char** argv) {
   }
 
   gfx::setHighRefresh(displayMode == 1);
+  // After the fade to a game: black while it boots towards the save state it will load (its boot screens, a
+  // white flash), and for a few of the loaded game's frames, then the fade in.
+  fadeEarly = true;  // (a game starts as the screen fades out: loading takes a few seconds)
+  static auto gameHold = [] {
+    if (running && pendingLoadSlot) return true;
+    if (blackAfterLoad <= 0 && blackGameFrames <= 0) return false;
+    if (!running || nowMs() > blackLimit) { blackAfterLoad = blackGameFrames = 0; return false; }
+    if (blackAfterLoad > 0) blackAfterLoad--;
+    if (blackGameFrames > 0) {
+      if (sw2_game_frame_intervals) { float iv[64]; blackGameFrames -= sw2_game_frame_intervals(&blackFrameSeq, iv, 64); }
+      else blackGameFrames = 0;  // (no game-frame events: the refreshes alone)
+    }
+    return blackAfterLoad > 0 || blackGameFrames > 0;
+  };
+  fadeHold = [] {
+    if (gameHold()) return true;
+    return loadingFadingOut();  // (ready: "Loading" fades out first, then the game fades in)
+  };
 
   while (appletMainLoop() && !quitApp) {
     if (autoTest && !autoNoActivity) {
@@ -4207,6 +4693,7 @@ int main(int argc, char** argv) {
     if (autoTest && running) bits |= autoPressBits();
     frameDrawn = false;
     const bool wasRunning = mode == "running";
+    if (fadeBusy()) bits = bits2 = bits3 = bits4 = 0;  // (fading to black: the game starting or quitting gets no input)
     otherPlayersMenuCombo = menuCombo(bits3) || menuCombo(bits4);  // players 3-4 can open the menu too
     if (wasRunning) runFrame(bits, bits2, false);
     updateVibration(mode == "running" && running);
@@ -4215,13 +4702,29 @@ int main(int argc, char** argv) {
       handleUi(uiBits(&pad1, bits) | uiBits(&pad2, bits2) | uiBits(&pad3, bits3) | uiBits(&pad4, bits4));  // every player's controller drives the menus
     }
     pollUpdater();
+    pollLoading();
+    if (autoTest && running && autoTelemetrySec > 0) {  // tests: telemetry every autoTelemetrySec
+      if (!autoTelemetryNext) { autoTelemetryStart = nowMs(); autoTelemetryNext = autoTelemetryStart; }
+      if (nowMs() >= autoTelemetryNext) { logTelemetry(); autoTelemetryNext += autoTelemetrySec * 1000; }
+    }
     double t = nowMs();
     hits.clear();  // drawing below registers this frame's touch targets
+    {  // Settings and the in-game menu fade in and out quickly (from and back to the game list or the game only)
+      static string drawnMode;
+      if (mode != drawnMode) {
+        if (mode == "menu" && running) menuFade.open(drawnMode == "running");
+        else if (drawnMode == "menu") menuFade.close(mode == "running");
+        if (mode == "settings") settingsFade.open(drawnMode == "browser");
+        else if (drawnMode == "settings") settingsFade.close(mode == "browser");
+        drawnMode = mode;
+      }
+    }
     {  // box art: reload as it arrives; say how it went when the run ends
       static bool artWasRunning = false; static int artSeen = 0;
       auto& b = boxart::status();
       if (b.running && b.found != artSeen) { artSeen = b.found; clearArtCache(); staleCovers(false); }
-      if (mode == "browser" && artCheckPending && !autoTest) { artCheckPending = false; maybeAskArt(); }
+      if (mode == "browser" && artCheckPending && !autoTest && !fadeBusy()) { artCheckPending = false; maybeAskArt(); }
+      if (mode == "browser" && updateStartPending && !autoTest && !fadeBusy()) { updateStartPending = false; maybeStartUpdateCheck(); }  // (after the box art question, if any)
       if (artWasRunning && !b.running) { clearArtCache(); staleCovers(true); resetTitles(); orderRoms(); artSeen = 0; showToast(b.message, 4000); }
       artWasRunning = b.running;
       if (titleIndexDirty && !b.running) saveTitleIndex();  // (new titles read: kept for the next start)
@@ -4231,15 +4734,19 @@ int main(int argc, char** argv) {
     if (gameView != (running && (mode == "running" || mode == "menu" || mode == "remap" || mode == "message" || mode == "stateslots"))) gfx::beginFrame(running ? gfx::Color{0, 0, 0, 1} : col(C_BG));
     if (running && (mode == "running" || mode == "menu" || mode == "remap" || mode == "message" || mode == "stateslots")) {
       drawGame(mode != "running");
-      if (mode == "menu") drawMenu();
-      if (mode == "remap") { if (dimInMenu) gfx::rect(0, 0, gfx::UI_W, gfx::UI_H, gfx::Color{0, 0, 0, 0.6f}); drawRemap(); }
+      if (mode == "menu" || (mode == "running" && menuFade.alpha() > 0)) {  // (closed: it fades out over the game)
+        const size_t h0 = hits.size();
+        gfx::opacity = menuFade.alpha(); drawMenu(); gfx::opacity = 1;
+        if (mode != "menu") hits.resize(h0);  // (its touch targets went with it)
+      }
+      if (mode == "remap") { drawMenuBackdrop(); drawRemap(); }
     } else if (updateScreen && (mode == "updating" || mode == "message")) drawBrowser();  // the update's boxes: over the game list
-    else if (mode == "settings") drawSettings();
+    else if (mode == "settings") { drawBrowser(); drawSettingsFaded(); }  // (the game list behind, blurred and dark)
     else if (mode == "memcards") drawMemoryCards();
     else if (mode == "credits") drawCredits();
     else if (mode == "remap") drawRemap();
     else if (mode == "folders") drawFolderPicker();
-    else drawBrowser();
+    else { drawBrowser(); if (mode == "browser" && settingsFade.alpha() > 0) drawSettingsFaded(); }  // (closed: it fades out)
     if (mode == "message") drawMessage();
     if (mode == "updating") drawUpdating();
     if (mode == "continue") drawContinue();
@@ -4262,9 +4769,13 @@ int main(int argc, char** argv) {
       showToast(ok ? string("Screenshot saved: ") + name : "Screenshot failed");
     }
     drawToast();
+    drawFade();  // (over everything)
+    if (loadingWanted()) drawLoadingText();
+    else loadingDone();
     double td = nowMs();
     gfx::endFrame(frameQueue);
     double te = nowMs();
+    fadeStep();  // (black on screen: start or quit the game now)
     phase[0] += tb - ta; phase[1] += tc - tb; phase[2] += t - tc; phase[3] += td - t; phase[4] += te - td; phaseN++;
 
     double after = nowMs();

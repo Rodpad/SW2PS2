@@ -81,7 +81,7 @@ export OUTPUT	:=	$(CURDIR)/$(TARGET)
 export TOPDIR	:=	$(CURDIR)
 export VPATH	:=	$(foreach dir,$(SOURCES),$(CURDIR)/$(dir))
 export DEPSDIR	:=	$(CURDIR)/$(BUILD)
-CPPFILES	:=	main.cpp cores.cpp uigfx.cpp audio.cpp bridge_core.cpp boxart.cpp updater.cpp stb_image.cpp
+CPPFILES	:=	main.cpp stress.cpp cores.cpp uigfx.cpp audio.cpp bridge_core.cpp boxart.cpp updater.cpp stb_image.cpp
 CPPFILES	+=	armsx2_compat.cpp armsx2_app.cpp
 CPPFILES	+=	PS2MemoryCard.cpp PS2SaveFile.cpp PS2McDir.cpp PS2McEcc.cpp PS2IconSys.cpp PS2Icon.cpp cardicon.cpp Error.cpp sjis.cpp lzari.cpp
 ifeq ($(ARMSX2_VK),1)

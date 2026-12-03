@@ -231,7 +231,14 @@ static std::string sw2CueTarget(const char* path) {
   fclose(f); return out;
 }
 #endif
+// Loading comes in two parts: ps2_load_begin starts the core (the slow part: it waits for the core's CPU thread to
+// set up) and makes no GL or Vulkan display calls, so it may run on another thread while the front end keeps
+// drawing; ps2_load_finish then opens the display, on the main thread.
 const char* ps2_load(const char* path) {
+  const char* e = ps2_load_begin(path);
+  return e ? e : ps2_load_finish();
+}
+const char* ps2_load_begin(const char* path) {
 #ifdef SW2_ARMSX2
   static std::string sw2Image; sw2Image = sw2CueTarget(path); if (path) path = sw2Image.c_str();
 #endif
@@ -252,6 +259,9 @@ const char* ps2_load(const char* path) {
   logLine(1, "bridge: loaded, %ux%u, %.2f fps, %.0f Hz", av.geometry.base_width, av.geometry.base_height, av.timing.fps, av.timing.sample_rate);
   retro_set_controller_port_device(0, RETRO_DEVICE_JOYPAD); retro_set_controller_port_device(1, RETRO_DEVICE_JOYPAD);  // the core's DualShock 2 (sticks included)
   loaded = true; audioBuf.clear();
+  return NULL;
+}
+const char* ps2_load_finish(void) {
 #ifdef SW2_VK
   if (vkGranted) {
     std::string err;
