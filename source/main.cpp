@@ -192,6 +192,7 @@ extern "C" uint32_t sw2_ee_wait_cycles;
 // Defaults (the author's chosen setup, 2026-11-14).
 static int aspectMode = 2, scaleMode = 1, cropMode = 0, crtStyle = 0, paletteMode = 0, statsLevel = 0;
 static int runAhead = 0, frameDelay = 0, audioBuffer = 1, displayMode = 1, ffMode = 0, ffSpeed = 1;
+static int motionMode = 0;  // Motion: Off, BFI, Framegen, Framegen (low delay) (BFI only on a TV: see motionChoices)
 static bool rewindOn = false;
 static bool sw2_audio_panic_refill = true;
 // PS2 options (apply when a game starts).
@@ -740,7 +741,7 @@ static Json settingsJson(const GameVals& g) {
   j.set("romDir", Json::string(romDir)); j.set("biosDir", Json::string(biosDir));
   j.set("advanced", Json::boolean(showAdvanced));
   j.set("runAhead", Json::number(runAhead)); j.set("frameDelay", Json::number(frameDelay)); j.set("audioBuffer", Json::number(audioBuffer));
-  j.set("display", Json::number(displayMode)); j.set("rewind", Json::boolean(rewindOn)); j.set("ffMode", Json::number(ffMode)); j.set("ffSpeed", Json::number(ffSpeed));
+  j.set("display", Json::number(displayMode)); j.set("motion", Json::number(motionMode)); j.set("rewind", Json::boolean(rewindOn)); j.set("ffMode", Json::number(ffMode)); j.set("ffSpeed", Json::number(ffSpeed));
   j.set("ps2Resolution", Json::number(ps2Resolution)); j.set("ps2EeSpeed", Json::number(ps2EeSpeed)); j.set("ps2Fpu", Json::number(ps2Fpu)); j.set("ps2CycleSkip", Json::number(ps2CycleSkip));
   { Json rb = Json::object(); for (auto& kv : gameReadback) if (kv.second) rb.set(kv.first, Json::number(kv.second)); j.set("gameReadback", rb); }
   { Json vu = Json::object(); for (auto& kv : gameVu0) if (kv.second) vu.set(kv.first, Json::number(kv.second)); j.set("gameVu0", vu); }
@@ -794,7 +795,7 @@ static void applySettingsJson(const Json& v) {
   if (const Json* r = v.get("romDir")) if (r->isStr() && !r->s.empty()) romDir = r->s;
   if (const Json* r = v.get("biosDir")) if (r->isStr() && !r->s.empty()) biosDir = r->s;
   runAhead = pick(v.get("runAhead"), RUN_AHEADS.size(), runAhead); frameDelay = pick(v.get("frameDelay"), FRAME_DELAYS.size(), frameDelay);
-  audioBuffer = pick(v.get("audioBuffer"), AUDIO_BUFFERS.size(), audioBuffer); displayMode = pick(v.get("display"), DISPLAY_MODES.size(), displayMode);
+  audioBuffer = pick(v.get("audioBuffer"), AUDIO_BUFFERS.size(), audioBuffer); displayMode = pick(v.get("display"), DISPLAY_MODES.size(), displayMode); motionMode = pick(v.get("motion"), 4, motionMode);
   ffMode = pick(v.get("ffMode"), FF_MODES.size(), ffMode); ffSpeed = pick(v.get("ffSpeed"), FF_SPEEDS.size(), ffSpeed);
   ps2Resolution = pick(v.get("ps2Resolution"), RESOLUTIONS.size(), ps2Resolution);
   ps2EeSpeed = pick(v.get("ps2EeSpeed"), EE_SPEEDS.size(), ps2EeSpeed);
@@ -1165,6 +1166,27 @@ static void checkHdVideoMode() {
 // Shows the core's latest frame; refits the picture when the SNES changes
 // resolution (e.g. between 256 and 512 wide modes).
 static void applyCrt();
+// Framegen: which frames bring a new picture (a game at 30 fps shows each one for two frames). The
+// core counts them only per second, so each frame is compared with the last by a hash of every other
+// row (about 0.1 ms at 1x).
+static unsigned long long fgPictures = 0;  // new pictures so far (while Framegen is chosen)
+static uint64_t fgHash = 0;
+static uint64_t frameHash(const uint32_t* px, int w, int h) {
+  uint64_t a = 0x9e3779b97f4a7c15ull, b = 1, c = 2, d = 3;
+  const int n = w / 2;
+  for (int y = 0; y < h; y += 2) {
+    const unsigned char* r = (const unsigned char*)(px + (size_t)y * w);
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+      uint64_t q[4]; memcpy(q, r + i * 8, 32);
+      a = ((a << 7) | (a >> 57)) ^ q[0]; b = ((b << 11) | (b >> 53)) ^ q[1];
+      c = ((c << 13) | (c >> 51)) ^ q[2]; d = ((d << 17) | (d >> 47)) ^ q[3];
+    }
+    for (; i < n; i++) { uint64_t q; memcpy(&q, r + i * 8, 8); a ^= q + (uint64_t)i; }
+    a += (uint64_t)y * 0x100000001b3ull;
+  }
+  return a ^ (b * 3) ^ (c * 5) ^ (d * 7) ^ ((uint64_t)w << 32 | (uint64_t)h);
+}
 static void showFrame() {
   if (!picture) return;
   checkHdVideoMode();
@@ -1178,6 +1200,7 @@ static void showFrame() {
     const uint64_t start = measure ? armGetSystemTick() : 0;
     gfx::pictureUpload(picture, px, vw, vh, vw);
     if (measure) vkp::recordUpload(armTicksToNs(armGetSystemTick() - start));
+    if (motionMode >= 2) { const uint64_t h = frameHash(px, vw, vh); if (h != fgHash) { fgHash = h; fgPictures++; } }
   }
   gfx::pictureSetFrameCount(picture, (float)emuFrames);
 }
@@ -1305,6 +1328,45 @@ static bool highRefresh() {
   if (displayMode != 1) return false;
   if (dispKnown) return dispHz >= 120 || dispVrr;
   return freeTickMs > 0 && freeTickMs < 12;  // fallback: measured refresh in menus
+}
+// Motion: each game frame is shown as two presents at a 120 Hz screen (fixed or VRR), whatever
+// the game's rate: no locked 60 is needed, and the screen keeps its usual 120 Hz / VRR pacing.
+// BFI (black frame insertion): black, then the frame (held until the next black, so a late frame
+// lengthens the lit picture, not the dark gap); every loop, new frame or not. Framegen: frames made
+// from the motion between the game's pictures, at every refresh between them (a game at 30 fps:
+// four a picture): in-between frames, the new picture a picture's time late (Framegen); or the new
+// picture at once, then it moved on along its motion until the next (Framegen (low delay): no delay,
+// but a part that stops or turns overshoots for a frame). BFI only when docked: the handheld screen is an LCD, where
+// the same refresh always lit can build up image retention; chosen on a TV it stays the choice,
+// off undocked (shown as such) and on again when docked.
+static bool docked() { return appletGetOperationMode() == AppletOperationMode_Console; }
+static bool motionReady() { return displayMode == 1 && dispKnown && (dispHz >= 120 || dispVrr); }
+static string motionBlocked() {
+  if (displayMode != 1) return "needs Display at 120 Hz";
+  if (dispKnown && dispHz < 120 && !dispVrr) return "this screen is 60 Hz";
+  return "";
+}
+static vector<int> motionValues() { return docked() ? vector<int>{0, 1, 2, 3} : vector<int>{0, 2, 3}; }
+static vector<string> motionChoices() {
+  vector<string> c = {"Off"};
+  if (docked()) c.push_back("BFI (black frame insertion)");
+  else if (motionMode == 1) c[0] = "Off (BFI when docked)";
+  c.push_back("Framegen");
+  c.push_back("Framegen (low delay)");
+  const string why = motionBlocked();
+  if (!why.empty()) for (size_t i = 1; i < c.size(); i++) c[i] += " (" + why + ")";
+  return c;
+}
+static int motionGet() {
+  const int v = motionMode == 1 && !docked() ? 0 : motionMode;
+  const vector<int> vals = motionValues();
+  for (size_t i = 0; i < vals.size(); i++) if (vals[i] == v) return (int)i;
+  return 0;
+}
+static void motionSet(int i) {
+  const vector<int> vals = motionValues();
+  const int v = i >= 0 && i < (int)vals.size() ? vals[i] : 0;
+  if (!(v == 0 && motionMode == 1 && !docked())) motionMode = v;
 }
 static void resetRewind() { rewind_clear(); }
 static void setAudioRatio(double r) { if (r != audioRatio) { audioRatio = r; C->set_audio_ratio(r); } }
@@ -2139,6 +2201,7 @@ static vector<MenuItem> menuItemsFor(int cat, bool adv) {
       opt("Corner softness", [] { return CORNER_SOFTNESS; }, [] { return cornerSoftness; }, [](int v) { cornerSoftness = v; }, pictureChanged),
       opt("Vignette", [] { return VIGNETTES; }, [] { return vignette; }, [](int v) { vignette = v; }, pictureChanged),
       opt("Vignette size", [] { return VIGNETTE_SIZES; }, [] { return vignetteSize; }, [](int v) { vignetteSize = v; }, pictureChanged),
+      opt("Motion", motionChoices, motionGet, motionSet, saveSettings),
       opt("Settings for", [] { return vector<string>{"All games", "This game"}; }, [] { return running->perGame ? 1 : 0; }, [](int v) { setPerGame(v != 0); },
           [] { pictureChanged(); refreshPicture(); }),
       act("Save screenshot", [] { closeMenu(); captureRequested = true; }),
@@ -2172,7 +2235,7 @@ static vector<MenuItem> menuItemsFor(int cat, bool adv) {
     vector<MenuItem> kept;
     static const vector<string> EMU = {"PS2 CPU speed", "PS2 CPU cycle skip", "GPU readbacks", "Blending accuracy", "Switch 2 CPU clock", "GPU clock", "Stats"};
     static const vector<string> PIC = {"Resolution", "Aspect", "Scale", "Overscan", "Settings for", "Anti-aliasing", "Force widescreen (where supported)", "Force progressive scan (where supported)", "Sharp 2D"};
-    static const vector<string> EFFECTS = {"Signal", "Shader", "Brightness boost", "Curvature", "Corner radius", "Corner softness", "Vignette", "Vignette size"};
+    static const vector<string> EFFECTS = {"Signal", "Shader", "Brightness boost", "Curvature", "Corner radius", "Corner softness", "Vignette", "Vignette size", "Motion"};
     static const vector<string> CTL = {"Pair controllers", "Player 1 buttons", "Player 2 buttons", "Multitap (players 3-4)", "Player 3 buttons", "Player 4 buttons", "Reset buttons to standard"};
     auto catOf = [](const string& l) { return contains(EMU, l) ? 1 : contains(PIC, l) ? 2 : contains(EFFECTS, l) ? 3 : contains(CTL, l) ? 4 : 0; };
     const bool multitap = running && multitapFor(running->name);
@@ -2344,6 +2407,7 @@ static vector<SettingItem> settingsItems() {
       {"Frame delay (60 Hz)", [] { return FRAME_DELAYS; }, [] { return frameDelay; }, [](int v) { frameDelay = v; }},
       {"Audio buffer", [] { return AUDIO_BUFFERS; }, [] { return audioBuffer; }, [](int v) { audioBuffer = v; }},
       {"Display", [] { return DISPLAY_MODES; }, [] { return displayMode; }, [](int v) { displayMode = v; gfx::setHighRefresh(v == 1); }},
+      {"Motion", motionChoices, motionGet, motionSet},
       {"Rewind (hold ZL)", [] { return OFF_ON; }, [] { return rewindOn ? 1 : 0; }, [](int v) { rewindOn = v != 0; }},
       {"Fast-forward", [] { return FF_MODES; }, [] { return ffMode; }, [](int v) { ffMode = v; }},
       {"Fast-forward speed", [] { return FF_SPEEDS; }, [] { return ffSpeed; }, [](int v) { ffSpeed = v; }},
@@ -2369,7 +2433,7 @@ static const vector<string> SETTINGS_CATS = {"Emulation", "Picture", "Effects", 
 static int settingsCat = 0;  // settingsIndex -1: the cursor is on the category tabs
 static int settingsCatOf(const string& label) {
   static const vector<string> EMU = {"Emulated CPU speed (next start)", "Emulated CPU cycle skip (next start)", "Switch 2 CPU clock (next start)", "GPU clock", "Quick-resume save", "Auto-load Quick-resume save", "Audio buffer", "Frame delay (60 Hz)"};
-  static const vector<string> PIC = {"Resolution", "Aspect", "Scale", "Overscan", "Display", "Anti-aliasing", "Force widescreen (where supported)", "Force progressive scan (where supported)", "Sharp 2D"};
+  static const vector<string> PIC = {"Resolution", "Aspect", "Scale", "Overscan", "Display", "Motion", "Anti-aliasing", "Force widescreen (where supported)", "Force progressive scan (where supported)", "Sharp 2D"};
   static const vector<string> EFFECTS = {"Signal", "Shader", "Brightness boost", "Curvature", "Corner radius", "Corner softness", "Vignette", "Vignette size"};
   static const vector<string> CTL = {"Vibration", "Pair controllers", "Player 1 buttons", "Player 2 buttons", "Multitap (players 3-4)", "Player 3 buttons", "Player 4 buttons", "Reset button mapping"};
   static const vector<string> LIBRARY = {"ROM folder", "Game list view", "Game details panel", "Game names", "Download missing box art and descriptions", "Download all box art and descriptions"};
@@ -3270,6 +3334,7 @@ static bool autoStartRun() {
   frameDelay = autoFixedSettings ? 0 : autoFrameDelayDefault;
   const int testDisplay = autoFixedSettings ? pick(j->get("display"), DISPLAY_MODES.size(), 1) : autoDisplayDefault;
   if (displayMode != testDisplay) { displayMode = testDisplay; gfx::setHighRefresh(displayMode == 1); }
+  motionMode = pick(j->get("motion"), 4, 0);  // 0 Off, 1 BFI, 2 Framegen, 3 Framegen (low delay)
   const Json* vkMeasure = j->get("measureVulkan");
   const Json* vuBlocks = j->get("traceVu0Blocks");
   if (sw2ax_trace_vu0_blocks) sw2ax_trace_vu0_blocks(vuBlocks && vuBlocks->isBool() && vuBlocks->b);
@@ -4246,6 +4311,7 @@ int main(int argc, char** argv) {
     string slog;
     int n = gfx::loadShaders(SHADER_FILES, slog);
     record("gpu timer: %s", gfx::gpuTimerAvailable() ? "yes" : "no");
+    record("anisotropic filtering: %.0fx", gfx::textureAnisotropy());
   record("shaders: %d/%d compiled%s%s", n, (int)SHADER_FILES.size(), slog.empty() ? "" : " - ", slog.c_str());
   }
   graphImage = gfx::imageCreate(GRAPH_W, GRAPH_H);
@@ -4665,7 +4731,11 @@ int main(int argc, char** argv) {
     // 120 Hz / VRR: present once per SNES frame (60.0988 Hz, the same rate as the NES) on a clock, so a
     // VRR screen refreshes exactly with the game (even frame times, no audio
     // stretch); input is read right after the wait (late, like frame delay).
-    if (highRefresh() && running && (mode == "running" || (mode == "menu" && !pauseInMenu))) {
+    // Motion on a screen at a fixed 120 Hz (no VRR): the screen paces the game instead, two refreshes
+    // a frame (60.0 frames a second). On the 59.94 Hz clock the presents fell a refresh behind every
+    // 8 seconds, and that refresh showed the frame twice running (with BFI a bright flash).
+    const bool motionPaced = motionMode > 0 && motionReady() && dispHz >= 120 && !dispVrr && mode == "running" && (motionMode != 1 || docked());
+    if (highRefresh() && !motionPaced && running && (mode == "running" || (mode == "menu" && !pauseInMenu))) {
       double period = 1000.0 / NES_RATE, tnow = nowMs();
       if (!vrrNext || tnow - vrrNext > period * 2) vrrNext = tnow;  // start or resync after a stall
       while (nowMs() < vrrNext - 0.25) svcSleepThread(250000);
@@ -4680,13 +4750,25 @@ int main(int argc, char** argv) {
     for (PadState* p : {&pad1, &pad2, &pad3, &pad4})
       if (padIsConnected(p)) { const u32 st = padGetStyleSet(p); if (st == HidNpadStyleTag_NpadJoyLeft || st == HidNpadStyleTag_NpadJoyRight) singleJoyConConnected = true; }
     u64 bits = padGetButtons(&pad1), bits2 = padGetButtons(&pad2), bits3 = padGetButtons(&pad3), bits4 = padGetButtons(&pad4);
+    {  // the right stick turns the box art (not with a single Joy-Con: its stick moves the cursor)
+      const HidAnalogStickState r1 = padGetStickPos(&pad1, 1), r2 = padGetStickPos(&pad2, 1);
+      const HidAnalogStickState& r = abs(r2.x) + abs(r2.y) > abs(r1.x) + abs(r1.y) ? r2 : r1;
+      artStickX = singleJoyConConnected ? 0 : std::max(-1.0f, std::min(1.0f, r.x / (float)JOYSTICK_MAX));
+      artStickY = singleJoyConConnected ? 0 : std::max(-1.0f, std::min(1.0f, r.y / (float)JOYSTICK_MAX));
+    }
     touchUpdate();
     if (autoTest && running) bits |= autoPressBits();
     frameDrawn = false;
     const bool wasRunning = mode == "running";
     if (fadeBusy()) bits = bits2 = bits3 = bits4 = 0;  // (fading to black: the game starting or quitting gets no input)
     otherPlayersMenuCombo = menuCombo(bits3) || menuCombo(bits4);  // players 3-4 can open the menu too
-    if (wasRunning) runFrame(bits, bits2, false);
+    // Buttons still held from a menu (the A that chose Resume or Quit game, the one that started the
+    // game) do not reach the game until they are let go.
+    static u64 heldFromMenu = 0, heldFromMenu2 = 0; static bool heldWasRunning = false;
+    if (wasRunning && !heldWasRunning) { heldFromMenu = bits; heldFromMenu2 = bits2; }
+    heldFromMenu &= bits; heldFromMenu2 &= bits2;
+    heldWasRunning = wasRunning;
+    if (wasRunning) runFrame(bits & ~heldFromMenu, bits2 & ~heldFromMenu2, false);
     updateVibration(mode == "running" && running);
     if (!wasRunning) {
       if (mode == "menu" && running && !pauseInMenu) runFrame(0, 0, true);
@@ -4723,31 +4805,74 @@ int main(int argc, char** argv) {
     if (toastUntil && t > toastUntil) toastUntil = 0;
     if (hintUntil && t > hintUntil) hintUntil = 0;
     if (gameView != (running && (mode == "running" || mode == "menu" || mode == "remap" || mode == "message" || mode == "stateslots"))) gfx::beginFrame(running ? gfx::Color{0, 0, 0, 1} : col(C_BG));
-    if (running && (mode == "running" || mode == "menu" || mode == "remap" || mode == "message" || mode == "stateslots")) {
-      drawGame(mode != "running");
-      if (mode == "menu" || (mode == "running" && menuFade.alpha() > 0)) {  // (closed: it fades out over the game)
-        const size_t h0 = hits.size();
-        gfx::opacity = menuFade.alpha(); drawMenu(); gfx::opacity = 1;
-        if (mode != "menu") hits.resize(h0);  // (its touch targets went with it)
-      }
-      if (mode == "remap") { drawMenuBackdrop(); drawRemap(); }
-    } else if (updateScreen && (mode == "updating" || mode == "message")) drawBrowser();  // the update's boxes: over the game list
-    else if (mode == "settings") { drawBrowser(); drawSettingsFaded(); }  // (the game list behind, blurred and dark)
-    else if (mode == "memcards") drawMemoryCards();
-    else if (mode == "credits") drawCredits();
-    else if (mode == "remap") drawRemap();
-    else if (mode == "folders") drawFolderPicker();
-    else { drawBrowser(); if (mode == "browser" && settingsFade.alpha() > 0) drawSettingsFaded(); }  // (closed: it fades out)
-    if (mode == "message") drawMessage();
-    if (mode == "updating") drawUpdating();
-    if (mode == "continue") drawContinue();
-    if (mode == "stateslots") drawStateSlots();
-    if (running && mode == "running" && (rewinding || fastForward)) {
-      string tag = rewinding ? (rewind_count() ? "<< Rewind" : "<< Rewind (start)") : ">> " + FF_SPEEDS[ffSpeed];
-      float w = gfx::textWidth(tag, 22, gfx::BOLD) + 28;
-      gfx::rect(gfx::UI_W - 16 - w, 12, w, 40, gfx::Color{0, 0, 0, 0.6f}, 8);
-      textMid(tag, gfx::UI_W - 16 - w + 14, 12, 40, 22, col(C_TEXT), gfx::BOLD);
+    // Motion: while a game plays at 120 Hz (not under the menu or its fade, nor for a screenshot).
+    const bool motionOn = motionMode > 0 && motionReady() && mode == "running" && menuFade.alpha() <= 0 && !captureRequested && !loadingWanted();
+    const bool interpOn = motionOn && motionMode >= 2, bfiOn = motionOn && motionMode == 1 && docked();
+    // Framegen: frames since the last new picture, and frames a picture (the gap most of the last
+    // eight had: 1 at 60 fps, 2 at 30; a game at 30 fps now and then shows a picture a frame late,
+    // then the next a frame early). Each refresh j of a picture's 2 x that shows the time (j + 1) / n
+    // of the way from the previous picture to it, or (low delay) 1 + j / n, moved on past it.
+    static unsigned long long fgSeen = 0; static int fgSince = 0, fgGap[8] = {1, 1, 1, 1, 1, 1, 1, 1}, fgGapAt = 0, fgEvery = 1;
+    if (!interpOn) { fgSeen = fgPictures; fgSince = 0; }
+    else if (frameDrawn) {
+      if (fgPictures != fgSeen) {
+        fgSeen = fgPictures;
+        const int gap = fgSince + 1;
+        if (autoTest) {  // tests: the gaps, 60 at a time
+          static string gaps; gaps += (char)('0' + std::min(gap, 9));
+          if (gaps.size() >= 60) { record("framegen gaps: %s", gaps.c_str()); gaps.clear(); }
+        }
+        if (gap <= 4) {
+          fgGap[fgGapAt++ % 8] = gap;
+          int count[5] = {}, every = 1;
+          for (int g : fgGap) count[g]++;
+          for (int g = 2; g <= 4; g++) if (count[g] > count[every]) every = g;
+          if (count[every] <= 4) every = fgEvery;  // (no clear majority: as it was)
+          if (every != fgEvery) { fgEvery = every; record("framegen: a picture every %d frame%s", every, every > 1 ? "s" : ""); }
+        }
+        fgSince = 0;
+        if (picture) gfx::pictureFramegenNext(picture);
+      } else fgSince++;
     }
+    auto fgTime = [&](int sub) {
+      const int n = 2 * fgEvery, j = std::min(2 * fgSince + sub, n - 1);
+      return motionMode == 3 ? 1 + (float)j / n : (float)(j + 1) / n;
+    };
+    if (picture) {
+      if (interpOn) gfx::pictureSetFramegen(picture, fgTime(0));
+      else gfx::pictureSetBeam(picture, bfiOn ? 2 : 1, bfiOn ? 1 : 0, false, bfiOn);  // (BFI: black first)
+    }
+    { static int shown = -1; const int m = interpOn ? motionMode : bfiOn ? 1 : 0;
+      if (running && mode == "running" && m != shown) { shown = m; record("motion: %s", m == 3 ? "framegen (low delay)" : m == 2 ? "framegen" : m == 1 ? "BFI" : "off"); } }
+    // The picture and everything over it (drawn again for the second refresh at a fixed 120 Hz).
+    auto drawScene = [&] {
+      if (running && (mode == "running" || mode == "menu" || mode == "remap" || mode == "message" || mode == "stateslots")) {
+        drawGame(mode != "running");
+        if (mode == "menu" || (mode == "running" && menuFade.alpha() > 0)) {  // (closed: it fades out over the game)
+          const size_t h0 = hits.size();
+          gfx::opacity = menuFade.alpha(); drawMenu(); gfx::opacity = 1;
+          if (mode != "menu") hits.resize(h0);  // (its touch targets went with it)
+        }
+        if (mode == "remap") { drawMenuBackdrop(); drawRemap(); }
+      } else if (updateScreen && (mode == "updating" || mode == "message")) drawBrowser();  // the update's boxes: over the game list
+      else if (mode == "settings") { drawBrowser(); drawSettingsFaded(); }  // (the game list behind, blurred and dark)
+      else if (mode == "memcards") drawMemoryCards();
+      else if (mode == "credits") drawCredits();
+      else if (mode == "remap") drawRemap();
+      else if (mode == "folders") drawFolderPicker();
+      else { drawBrowser(); if (mode == "browser" && settingsFade.alpha() > 0) drawSettingsFaded(); }  // (closed: it fades out)
+      if (mode == "message") drawMessage();
+      if (mode == "updating") drawUpdating();
+      if (mode == "continue") drawContinue();
+      if (mode == "stateslots") drawStateSlots();
+      if (running && mode == "running" && (rewinding || fastForward)) {
+        string tag = rewinding ? (rewind_count() ? "<< Rewind" : "<< Rewind (start)") : ">> " + FF_SPEEDS[ffSpeed];
+        float w = gfx::textWidth(tag, 22, gfx::BOLD) + 28;
+        gfx::rect(gfx::UI_W - 16 - w, 12, w, 40, gfx::Color{0, 0, 0, 0.6f}, 8);
+        textMid(tag, gfx::UI_W - 16 - w + 14, 12, 40, 22, col(C_TEXT), gfx::BOLD);
+      }
+    };
+    drawScene();
     if (captureRequested && (mode == "running" || autoTest)) {  // (tests also capture the menu)
       captureRequested = false;
       char name[64]; time_t tt = time(nullptr); struct tm lt = *localtime(&tt);
@@ -4766,6 +4891,16 @@ int main(int argc, char** argv) {
     double td = nowMs();
     gfx::endFrame(frameQueue);
     double te = nowMs();
+    // Motion: the second present, straight after (the screen shows it a 120 Hz refresh later):
+    // BFI: the frame; Framegen: the next made frame (or the picture).
+    if (bfiOn || (interpOn && frameDrawn)) {
+      gfx::beginFrame(gfx::Color{0, 0, 0, 1});
+      hits.clear();
+      if (bfiOn) gfx::pictureSetBeam(picture, 2, 0, false, true);
+      if (interpOn) gfx::pictureSetFramegen(picture, fgTime(1));
+      drawScene(); drawToast(); drawFade();
+      gfx::endFrame(frameQueue);
+    }
     fadeStep();  // (black on screen: start or quit the game now)
     phase[0] += tb - ta; phase[1] += tc - tb; phase[2] += t - tc; phase[3] += td - t; phase[4] += te - td; phaseN++;
 

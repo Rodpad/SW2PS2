@@ -107,6 +107,11 @@ the game, and check **Items → Key Items** for volumes I–XXVI. Save in-game t
 
 ### Display and sound
 - 60 Hz, or 120 Hz with VRR on displays that support it; adjustable frame delay.
+- Motion (at 120 Hz, with or without VRR, at any game frame rate): BFI (black frame insertion, docked) for
+  sharper motion at half the brightness, or framegen, frames made from each part of the picture's motion
+  for every 120 Hz refresh, also in 30 fps games (four a game picture). Framegen: in-between frames (the
+  game's picture shown one picture late); Framegen (low delay): the picture at once, then moved on along
+  its motion until the next one (no delay, but a part that stops or turns overshoots briefly).
 - Volume, audio buffer size and controller vibration strength.
 
 ## Controllers
