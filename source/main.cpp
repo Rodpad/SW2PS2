@@ -19,6 +19,7 @@
 #include <malloc.h>
 #include <functional>
 #include <string>
+#include <mutex>
 #include <vector>
 
 #if __has_include("iteration_build_id.h")
@@ -145,6 +146,7 @@ static const vector<int> TV_BORDER_ORDER = {0, 11, 14, 12, 15, 3, 13, 19, 16, 7,
 static vector<string> tvBorderChoices() { vector<string> names; for (int id : TV_BORDER_ORDER) names.push_back(TV_BORDERS[id]); return names; }
 static int tvBorderChoice(int id) { auto i = std::find(TV_BORDER_ORDER.begin(), TV_BORDER_ORDER.end(), id); return i == TV_BORDER_ORDER.end() ? 0 : (int)(i - TV_BORDER_ORDER.begin()); }
 static int tvBorder = 0;
+static bool tvBorderDirty = false;
 static const vector<string> ASPECTS = {"1:1", "16:9", "4:3", "Stretch"}, SCALES = {"Integer", "Fit"}, CROPS = {"Show all", "Hide sides", "Hide all edges"};
 static const vector<string> CRT_STYLES = {"Off", "Scanlines", "Soft scanlines", "Bold scanlines", "Aperture grille", "Scanlines + grille",
                                           "Slot mask", "Shadow mask", "Dot mask", "LCD matrix", "Screen door"};
@@ -395,11 +397,20 @@ static void applyTvBorderEffects() {
     curvature = 2; cornerRadius = 2; cornerSoftness = 3; vignette = 2; vignetteSize = 2;
   }
 }
-static void selectTvBorder(int value) {
+static void activateTvBorder(int value) {
   if (value == tvBorder) return;
   if (!tvBorder && value) noBorderEffects = currentNoBorderEffects();
   tvBorder = value;
   if (tvBorder) applyTvBorderEffects(); else restoreNoBorderEffects();
+}
+// Keep the previous border active until the requested image is ready.
+static int pendingTvBorder = -1;
+static int requestedTvBorder() { return pendingTvBorder >= 0 ? pendingTvBorder : tvBorder; }
+static void selectTvBorder(int value) {
+  tvBorderDirty = true;
+  if (!value) { pendingTvBorder = -1; activateTvBorder(0); }
+  else if (value == tvBorder) pendingTvBorder = -1;
+  else pendingTvBorder = value;
 }
 static vector<string> borderEffectChoices(const vector<string>& choices, int current) {
   return tvBorder ? vector<string>{choices[current] + " (TV border)"} : choices;
@@ -825,6 +836,7 @@ static Json settingsJson(const GameVals& g) {
   return j;
 }
 static void saveSettings() {
+  tvBorderDirty = false;
   if (autoTest) return;  // a test run leaves the settings file alone
   GameVals g = running && running->perGame ? running->globalVals : gameValues();
   if (running && running->perGame && !writeText(running->settingsBase + ".settings.json", gameJson(gameValues()).dump())) record("Game settings save failed");
@@ -2141,8 +2153,10 @@ static int menuCat = 0;  // menuIndex -1: the cursor is on the category tabs
 static void showMenuItems(const string& title, const vector<MenuItem>& items) { menuItems = items; menuTitle = title; menuIndex = 0; menuTop = 0; menuHasTabs = false; }
 static bool captureRequested = false;
 static string captureName;  // set by test runs; otherwise the date and time
-static void closeMenu() { if (running) { mode = "running"; if (pauseInMenu) resetClock(); } }
+static void closeMenu() { if (tvBorderDirty) saveSettings(); if (running) { mode = "running"; if (pauseInMenu) resetClock(); } }
 static void pictureChanged() { fitPicture(); applyCrt(); saveSettings(); }
+static void borderPictureChanged() { fitPicture(); applyCrt(); tvBorderDirty = true; }
+static void borderSelectionChanged() { if (pendingTvBorder < 0) borderPictureChanged(); }
 static void setPerGame(bool on) {
   if (on == running->perGame) return;
   if (on) { running->perGame = true; saveSettings(); showToast("Settings saved for this game"); }
@@ -2309,7 +2323,7 @@ static vector<MenuItem> menuItemsFor(int cat, bool adv) {
       opt("Resolution", [] { vector<string> a = {"Auto (" + RESOLUTIONS[ps2Resolution] + ")"}; for (auto& x : RESOLUTIONS) a.push_back(x); return a; },
           [] { auto it = gameRes.find(running->name); return it == gameRes.end() ? 0 : it->second; },
           [](int v) { gameRes[running->name] = v; }, [] { saveSettings(); applyResolutionLive(); }),
-      opt("TV border", [] { return tvBorderChoices(); }, [] { return tvBorderChoice(tvBorder); }, [](int v) { selectTvBorder(TV_BORDER_ORDER[v]); }, pictureChanged),
+      opt("TV border", [] { return tvBorderChoices(); }, [] { return tvBorderChoice(requestedTvBorder()); }, [](int v) { selectTvBorder(TV_BORDER_ORDER[v]); }, borderSelectionChanged),
       opt("Aspect", [] { return tvBorder ? vector<string>{"4:3 (TV border)"} : ASPECTS; }, [] { return tvBorder ? 0 : aspectMode; }, [](int v) { if (!tvBorder) aspectMode = v; }, pictureChanged),
       opt("Scale", [] { return tvBorder ? vector<string>{"Automatic (TV border)"} : vector<string>{scaleLabel(0), scaleLabel(1)}; }, [] { return tvBorder ? 0 : scaleMode; }, [](int v) { if (!tvBorder) scaleMode = v; }, pictureChanged),
       opt("Overscan", [] { return CROPS; }, [] { return cropMode; }, [](int v) { cropMode = v; }, pictureChanged),
@@ -2353,7 +2367,7 @@ static vector<MenuItem> menuItemsFor(int cat, bool adv) {
   };
   {
     vector<MenuItem> kept;
-    static const vector<string> EMU = {"PS2 CPU speed", "PS2 CPU cycle skip", "GPU readbacks", "Blending accuracy", "Switch 2 CPU clock", "GPU clock", "Stats"};
+    static const vector<string> EMU = {"PS2 CPU speed", "PS2 CPU cycle skip", "GPU readbacks", "VU0 timing", "Blending accuracy", "Switch 2 CPU clock", "GPU clock", "Stats"};
     static const vector<string> PIC = {"TV border", "Resolution", "Aspect", "Scale", "Overscan", "Settings for", "Anti-aliasing", "Force widescreen (where supported)", "Force progressive scan (where supported)", "Sharp 2D"};
     static const vector<string> EFFECTS = {"Signal", "Shader", "Brightness boost", "Curvature", "Corner radius", "Corner softness", "Vignette strength", "Vignette size", "Motion"};
     static const vector<string> CTL = {"Pair controllers", "Player 1 buttons", "Player 2 buttons", "Multitap (players 3-4)", "Player 3 buttons", "Player 4 buttons", "Reset buttons to standard"};
@@ -2365,6 +2379,7 @@ static vector<MenuItem> menuItemsFor(int cat, bool adv) {
   }
   static const vector<string> biosGameOrder = {"Resume", "Exit BIOS", "Reset", "Save screenshot", "Advanced options"};
   orderMenuItems(items, running->bios && cat == 0 ? biosGameOrder : menuPriority(cat == 3 ? 2 : cat == 4 ? 3 : cat, false));
+  if (cat == 2) { auto it = std::find_if(items.begin(), items.end(), [](const MenuItem& item) { return item.label == "TV border"; }); if (it != items.end()) std::rotate(items.begin(), it, it + 1); }
   return items;
 }
 // The fixed number of rows the tabbed menu is sized for: its largest category with every
@@ -2522,7 +2537,7 @@ static vector<SettingItem> settingsItems() {
                  resetMapArmed = false; for (int pl = 0; pl < 4; pl++) resetPadMap(pl); saveSettings(); showToast("All players back on the standard layout", 2500); }},
       {"Switch 2 CPU clock (next start)", [] { return CPU_CLOCKS; }, [] { return cpuClock; }, [](int v) { cpuClock = v; }},
       {"GPU clock", [] { return GPU_CLOCKS; }, [] { return gpuClock; }, [](int v) { gpuClock = v; }},
-      {"TV border", [] { return tvBorderChoices(); }, [] { return tvBorderChoice(tvBorder); }, [](int v) { selectTvBorder(TV_BORDER_ORDER[v]); }},
+      {"TV border", [] { return tvBorderChoices(); }, [] { return tvBorderChoice(requestedTvBorder()); }, [](int v) { selectTvBorder(TV_BORDER_ORDER[v]); }},
       {"Aspect", [] { return tvBorder ? vector<string>{"4:3 (TV border)"} : ASPECTS; }, [] { return tvBorder ? 0 : aspectMode; }, [](int v) { if (!tvBorder) aspectMode = v; }},
       {"Scale", [] { return tvBorder ? vector<string>{"Automatic (TV border)"} : SCALES; }, [] { return tvBorder ? 0 : scaleMode; }, [](int v) { if (!tvBorder) scaleMode = v; }},
       {"Overscan", [] { return CROPS; }, [] { return cropMode; }, [](int v) { cropMode = v; }},
@@ -2603,6 +2618,7 @@ static vector<SettingItem> settingsFor(int cat, bool adv) {
   static const vector<string> libraryOrder = {"Game list view", "Game details panel", "Game names", "Download missing box art and descriptions", "Download all box art and descriptions", "ROM folder"};
   static const vector<string> appOrder = {"Theme", "UI size", "Stats", "Memory cards", "Start PS2 BIOS", "BIOS folder", "On-screen Menu button", "Pause in menu", "In-game menu background", "Advanced options", "Debug logging", "Reset all settings", "Licences & credits", "Check for updates at start", "Updates", "Check for updates", "Version"};
   orderMenuItems(items, cat == 4 ? libraryOrder : cat == 5 ? appOrder : menuPriority(cat == 2 ? 1 : cat == 3 ? 2 : cat, true));
+  if (cat == 1) { auto it = std::find_if(items.begin(), items.end(), [](const SettingItem& item) { return item.label == "TV border"; }); if (it != items.end()) std::rotate(items.begin(), it, it + 1); }
   return items;
 }
 
@@ -2745,24 +2761,7 @@ static void drawStatsBar() {
 }
 
 static void openMenu();
-// Duimon's original overlay PNGs are loaded one at a time and drawn over the picture.
-static gfx::Image* tvBorderImage = nullptr;
-static int tvBorderLoaded = -1;
-static void drawTvBorder() {
-  const int selected = tvBorderVisible ? tvBorder : 0;
-  if (selected != tvBorderLoaded) {
-    if (tvBorderImage) gfx::imageDestroy(tvBorderImage);
-    tvBorderImage = nullptr; tvBorderLoaded = selected;
-    if (selected > 0) {
-      char path[64]; snprintf(path, sizeof path, "romfs:/tv-borders/%02d.png", selected);
-      int w = 0, h = 0, components = 0;
-      unsigned char* pixels = stbi_load(path, &w, &h, &components, 4);
-      if (pixels && w == 3840 && h == 2160) tvBorderImage = gfx::imageCreateSmooth(w, h, (const uint32_t*)pixels);
-      if (pixels) stbi_image_free(pixels);
-    }
-  }
-  if (tvBorderImage) gfx::imageDraw(tvBorderImage, 0, 0, gfx::SCREEN_W / UI_SCALE, gfx::SCREEN_H / UI_SCALE);
-}
+#include "tvborder.inc"
 static void drawGame(bool dim) {
   if (running && !pendingStatePreview.empty() && mode == "running") {
     gfx::pictureDrawClean(picture, picX, picY, picW, picH, picCX, picCY, picCW, picCH);
@@ -4960,6 +4959,7 @@ int main(int argc, char** argv) {
       if (nowMs() >= autoTelemetryNext) { logTelemetry(); autoTelemetryNext += autoTelemetrySec * 1000; }
     }
     double t = nowMs();
+    pollTvBorder();
     hits.clear();  // drawing below registers this frame's touch targets
     {  // Settings and the in-game menu fade in and out quickly (from and back to the game list or the game only)
       static string drawnMode;
@@ -5162,6 +5162,7 @@ int main(int argc, char** argv) {
   gfx::pictureDestroy(picture);
   audio::shutdown();
   vkp::shutdown();  // before EGL: the driver is shared with Zink
+  stopTvBorderWorker();
   gfx::shutdown();
   record("exit");
   if (logFile) fclose(logFile);

@@ -15,7 +15,7 @@ vec3 shade(vec2 f, vec2 pw) {
   vec3 s0 = exp(-pow(dy / (w0 * 0.45), vec3(2.0)) * SCAN_STRENGTH * 2.0);
   vec3 s1 = exp(-pow((1.0 - dy) / (w1 * 0.45), vec3(2.0)) * SCAN_STRENGTH * 2.0);
   vec3 c = c0 * s0 + c1 * s1;
-  float k = scanlines();
+  float k = scanlines(f);
   if (k < 1.0) c = mix(mix(c0, c1, dy) * 0.55, c, k);  // lines too fine to draw: their average
   vec3 glow = lin(p); glow *= glow;
   float x = mod(floor(pw.x), 3.0);

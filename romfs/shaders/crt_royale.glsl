@@ -26,7 +26,7 @@ vec3 shade(vec2 f, vec2 pw) {
   vec2 p = f * src; float y = f.y * consoleLines() - 0.5, iy = floor(y), dy = y - iy;
   vec3 a = lineColor(iy - 1.0, p.x), b = lineColor(iy, p.x), c = lineColor(iy + 1.0, p.x), d = lineColor(iy + 2.0, p.x);
   vec3 beams = a * spot(dy + 1.0, a) + b * spot(dy, b) + c * spot(1.0 - dy, c) + d * spot(2.0 - dy, d);
-  float k = scanlines();
+  float k = scanlines(f);
   if (k < 1.0) beams = mix(mix(b, c, dy), beams, k);  // lines too fine to draw: their average (beams have area 1)
   vec3 halo = vec3(0.0);
   for (int k = 0; k < 8; k++) {

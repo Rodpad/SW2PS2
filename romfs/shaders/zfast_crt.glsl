@@ -3,7 +3,7 @@
 const float SCAN_DARK = 0.5, MASK_DARK = 0.25, BRIGHT = 1.2;
 vec3 shade(vec2 f, vec2 pw) {
   vec2 p = f * src;
-  float ly = f.y * consoleLines(), sy = fract(ly) - 0.5, k = scanlines();
+  float ly = f.y * consoleLines(), sy = fract(ly) - 0.5, k = scanlines(f);
   vec3 c = k > 0.0 ? linLine(p.x, floor(ly) + 0.5 + sy * 0.25) : lin(p);
   float l = luma(c);
   float sl = 1.0 - SCAN_DARK * (1.0 - l * 0.5) * smoothstep(0.0, 0.5, abs(sy) * (1.6 - l * 0.6));

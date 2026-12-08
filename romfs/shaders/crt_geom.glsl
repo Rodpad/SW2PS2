@@ -18,7 +18,7 @@ vec3 shade(vec2 f, vec2 pw) {
   vec2 p = f * src; float y = f.y * consoleLines() - 0.5, iy = floor(y), dy = y - iy;
   vec3 c0 = lineAt(iy, p.x), c1 = lineAt(iy + 1.0, p.x);
   vec3 c = c0 * beamWeight(dy, c0) + c1 * beamWeight(1.0 - dy, c1);
-  float k = scanlines();
+  float k = scanlines(f);
   if (k < 1.0) c = mix(mix(c0, c1, dy) * 0.75, c, k);  // lines too fine to draw: their average
   vec3 mask = mix(vec3(1.0, 1.0 - MASK, 1.0), vec3(1.0 - MASK, 1.0, 1.0 - MASK), mod(floor(pw.x), 2.0));
   return pow(c * mask, vec3(1.0 / OUTPUT_GAMMA));
