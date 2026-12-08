@@ -190,7 +190,7 @@ static const int FRAME_DELAY_MS[3] = {0, 4, 8};
 static const vector<string> AUDIO_BUFFERS = {"Small", "Normal", "Large"};
 static const int AUDIO_TARGET_FRAMES[3] = {1920, 2880, 4320};  // queued audio: 40 / 60 / 90 ms at 48 kHz
 static const vector<string> DISPLAY_MODES = {"60 Hz", "120 Hz / VRR"};
-static const vector<string> FF_MODES = {"Off", "Hold ZR", "Toggle ZR"};
+static const vector<string> FF_MODES = {"Off", "Hold Minus + ZR", "Toggle Minus + ZR"};  // (ZR alone is the PS2's R2)
 static const vector<string> FF_SPEEDS = {"1.5x", "2x", "3x", "4x"};
 static const double FF_FACTOR[4] = {1.5, 2, 3, 4};
 static const vector<string> STATS_LEVELS = {"Off", "FPS", "Full", "Full + graph"};
@@ -377,7 +377,7 @@ static void applyGpuClock(bool gameOn);  // GPU clock for the setting and resolu
 // Advanced options: hidden by default, leaving what a console's own emulator offers.
 static bool showAdvanced = false;  // default: hidden (also after Reset all settings)
 static const vector<string> ADVANCED_SETTINGS = {"Debug logging", "Emulated CPU speed (next start)", "CPU boost mode (next start)", "Switch 2 CPU clock (next start)", "GPU clock", "Scale", "Overscan", "Signal", "Curvature", "Corner radius", "Corner softness", "Vignette strength", "Vignette size",
-    "Brightness boost", "Stats", "Run-ahead", "Frame delay (60 Hz)", "Audio buffer", "Display", "Fast-forward speed", "In-game menu background", "Audio filter", "Turbo speed",
+    "Brightness boost", "Stats", "Run-ahead", "Frame delay (60 Hz)", "Audio buffer", "Display", "In-game menu background", "Audio filter", "Turbo speed",
     "Force widescreen (where supported)", "Force progressive scan (where supported)", "Emulated CPU cycle skip (next start)"};
 static const vector<string> ADVANCED_MENU = {"Run-ahead", "Stats", "Switch 2 CPU clock", "GPU clock", "Scale", "Overscan", "Signal", "Curvature", "Corner radius", "Corner softness", "Vignette strength", "Blending accuracy",
     "Vignette size", "Brightness boost", "Settings for", "Resolution",
@@ -953,7 +953,7 @@ static void applySettingsJson(const Json& v) {
     if (ver && ver->isNum() && ver->n >= 8) cpuClock = pick(v.get("cpuClock"), CPU_CLOCKS.size(), cpuClock);
     gpuClock = pick(v.get("gpuClockMode"), GPU_CLOCKS.size(), 0);  // ("gpuClock" before: always reset to Normal; now Auto)
   }
-  runAhead = 0; ffMode = 0; rewindOn = false;  // not on this core
+  runAhead = 0; rewindOn = false;  // not on this core
   // ("crt": the CRT strip styles were replaced by shaders in 2.5.0; old values are ignored.)
 }
 static void orderRoms();
@@ -2607,10 +2607,10 @@ static bool resetArmed = false;
 static const vector<string> SETTINGS_CATS = {"Emulation", "Picture", "Effects", "Controls", "Library", "App"};
 static int settingsCat = 0;  // settingsIndex -1: the cursor is on the category tabs
 static int settingsCatOf(const string& label) {
-  static const vector<string> EMU = {"Emulated CPU speed (next start)", "Emulated CPU cycle skip (next start)", "Switch 2 CPU clock (next start)", "GPU clock", "Quick-resume save", "Auto-load Quick-resume save", "Audio buffer", "Frame delay (60 Hz)"};
+  static const vector<string> EMU = {"Emulated CPU speed (next start)", "Emulated CPU cycle skip (next start)", "Switch 2 CPU clock (next start)", "GPU clock", "Quick-resume save", "Auto-load Quick-resume save", "Audio buffer", "Frame delay (60 Hz)", "Fast-forward speed"};
   static const vector<string> PIC = {"TV border", "Resolution", "Aspect", "Scale", "Overscan", "Display", "Motion", "Anti-aliasing", "Force widescreen (where supported)", "Force progressive scan (where supported)", "Sharp 2D"};
   static const vector<string> EFFECTS = {"Signal", "Shader", "Brightness boost", "Curvature", "Corner radius", "Corner softness", "Vignette strength", "Vignette size"};
-  static const vector<string> CTL = {"Vibration", "Pair controllers", "Player 1 buttons", "Player 2 buttons", "Multitap (players 3-4)", "Player 3 buttons", "Player 4 buttons", "Reset button mapping"};
+  static const vector<string> CTL = {"Fast-forward", "Vibration", "Pair controllers", "Player 1 buttons", "Player 2 buttons", "Multitap (players 3-4)", "Player 3 buttons", "Player 4 buttons", "Reset button mapping"};
   static const vector<string> LIBRARY = {"ROM folder", "Game list view", "Game details panel", "Game names", "Download missing box art and descriptions", "Download all box art and descriptions"};
   return contains(EMU, label) ? 0 : contains(PIC, label) ? 1 : contains(EFFECTS, label) ? 2 : contains(CTL, label) ? 3 : contains(LIBRARY, label) ? 4 : 5;
 }
@@ -2631,8 +2631,8 @@ static vector<SettingItem> settingsFor(int cat, bool adv) {
   if (cat == 5) for (auto& it : settingsItems()) if (it.label == "Theme") items.push_back(it);  // App's first rows
   if (cat == 5) items.push_back({"Advanced options", [] { return vector<string>{"Hidden", "Shown"}; }, [] { return showAdvanced ? 1 : 0; },
                                  [](int v) { showAdvanced = v != 0; useDefaultsForHidden(); rebuildSettings(); }});
-  // Not on this core: run-ahead, rewind, fast-forward, turbo and button remapping.
-  static const vector<string> NOT_HERE = {"Run-ahead", "Rewind (hold ZL)", "Fast-forward", "Fast-forward speed", "Turbo speed", "Button mapping for", "Audio filter",
+  // Not on this core: run-ahead, rewind, turbo and button remapping.
+  static const vector<string> NOT_HERE = {"Run-ahead", "Rewind (hold ZL)", "Turbo speed", "Button mapping for", "Audio filter",
       "Switch A button", "Switch B button", "Switch X button", "Switch Y button", "Switch L button", "Switch R button"};
   for (auto& it : settingsItems())
     if (!contains(NOT_HERE, it.label) && (adv || !contains(ADVANCED_SETTINGS, it.label)) && settingsCatOf(it.label) == cat && it.label != "Theme" && it.label != "Debug logging" &&
@@ -2985,14 +2985,17 @@ static void runFrame(u64 bits, u64 bits2, bool behindMenu) {
   // Fast-forward (ZR hold or toggle) and rewind (hold ZL); both together open
   // the menu, so each acts only while the other is not held.
   bool both = menuCombo(bits);
-  bool zr = false, zl = false;  // ZL/ZR are the PS2's L2/R2: no fast-forward or rewind here
+  // ZL/ZR are the PS2's L2/R2, so fast-forward is Minus (Select) + ZR, which the game then does not get.
+  bool zr = (bits & HidNpadButton_Minus) && (bits & HidNpadButton_ZR), zl = false;
   (void)both;
+  if (ffMode && zr) bits &= ~(u64)(HidNpadButton_Minus | HidNpadButton_ZR);
   if (ffMode == 2 && zr && !ffPrevHeld) ffLatched = !ffLatched;
   ffPrevHeld = zr;
   if (ffMode != 2) ffLatched = false;
   bool wasFast = fastForward;
   fastForward = ffMode == 1 ? zr : ffMode == 2 ? ffLatched : false;
   if (wasFast != fastForward && !fastForward) emuAcc = 0;
+  if (wasFast != fastForward && sw2ax_set_unthrottled && !autoUnthrottled) sw2ax_set_unthrottled(fastForward);  // the core's limiter off while fast
   bool wasRewinding = rewinding;
   rewinding = rewindOn && zl && snapsReady;
   if (wasRewinding && !rewinding) C->audio_reset();  // resume sound cleanly from the rewound point
