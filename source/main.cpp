@@ -5053,15 +5053,18 @@ int main(int argc, char** argv) {
         textMid(tag, gfx::UI_W - 16 - w + 14, 12, 40, 22, col(C_TEXT), gfx::BOLD);
       }
     };
+    // Save screenshot: only once the in-game and cycle menus have fully faded out,
+    // so the capture shows the game alone (checked before drawing this frame).
+    const bool overlaysGone = menuFade.alpha() <= 0 && cycleFade.alpha() <= 0;
     drawScene();
-    if (captureRequested && (mode == "running" || autoTest)) {  // (tests also capture the menu)
+    if (captureRequested && ((mode == "running" && overlaysGone) || autoTest)) {  // (tests also capture the menu)
       captureRequested = false;
       char name[64]; time_t tt = time(nullptr); struct tm lt = *localtime(&tt);
       snprintf(name, sizeof name, "%04d%02d%02d-%02d%02d%02d.png", lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday, lt.tm_hour, lt.tm_min, lt.tm_sec);
       if (!captureName.empty()) { snprintf(name, sizeof name, "%s.png", captureName.c_str()); captureName.clear(); }
       string dir = string(DATA_DIR) + "/screenshots";
       mkdir(dir.c_str(), 0777);
-      bool ok = gfx::screenshot((dir + "/" + name).c_str());
+      bool ok = gfx::screenshot((dir + "/" + name).c_str(), !autoTest);  // (tests: written before going on, as they expect)
       record("screenshot %s: %s", name, ok ? "saved" : "failed");
       showToast(ok ? string("Screenshot saved: ") + name : "Screenshot failed");
     }
