@@ -190,7 +190,7 @@ static const int FRAME_DELAY_MS[3] = {0, 4, 8};
 static const vector<string> AUDIO_BUFFERS = {"Small", "Normal", "Large"};
 static const int AUDIO_TARGET_FRAMES[3] = {1920, 2880, 4320};  // queued audio: 40 / 60 / 90 ms at 48 kHz
 static const vector<string> DISPLAY_MODES = {"60 Hz", "120 Hz / VRR"};
-static const vector<string> FF_MODES = {"Off", "Hold Minus + ZR", "Toggle Minus + ZR"};  // (ZR alone is the PS2's R2)
+static const vector<string> FF_MODES = {"Off", "Hold Plus + ZR", "Toggle Plus + ZR"};  // (ZR alone is the PS2's R2)
 static const vector<string> FF_SPEEDS = {"1.5x", "2x", "3x", "4x"};
 static const double FF_FACTOR[4] = {1.5, 2, 3, 4};
 static const vector<string> STATS_LEVELS = {"Off", "FPS", "Full", "Full + graph"};
@@ -212,7 +212,7 @@ extern "C" uint32_t sw2_ee_wait_cycles;
 /* ---------------- State ---------------- */
 // Defaults (the author's chosen setup, 2026-11-14).
 static int aspectMode = 2, scaleMode = 1, cropMode = 0, crtStyle = 0, paletteMode = 0, statsLevel = 0;
-static int runAhead = 0, frameDelay = 0, audioBuffer = 1, displayMode = 1, ffMode = 0, ffSpeed = 1;
+static int runAhead = 0, frameDelay = 0, audioBuffer = 1, displayMode = 1, ffMode = 1, ffSpeed = 1;
 static int motionMode = 0;  // Motion: Off, BFI, Framegen, Framegen (low delay) (BFI only on a TV: see motionChoices)
 static bool rewindOn = false;
 static bool sw2_audio_panic_refill = true;
@@ -841,7 +841,7 @@ static Json settingsJson(const GameVals& g) {
   j.set("romDir", Json::string(romDir)); j.set("biosDir", Json::string(biosDir));
   j.set("advanced", Json::boolean(showAdvanced));
   j.set("runAhead", Json::number(runAhead)); j.set("frameDelay", Json::number(frameDelay)); j.set("audioBuffer", Json::number(audioBuffer));
-  j.set("display", Json::number(displayMode)); j.set("motion", Json::number(motionMode)); j.set("rewind", Json::boolean(rewindOn)); j.set("ffMode", Json::number(ffMode)); j.set("ffSpeed", Json::number(ffSpeed));
+  j.set("display", Json::number(displayMode)); j.set("motion", Json::number(motionMode)); j.set("rewind", Json::boolean(rewindOn)); j.set("fastForward", Json::number(ffMode)); j.set("ffSpeed", Json::number(ffSpeed));
   j.set("ps2Resolution", Json::number(ps2Resolution)); j.set("ps2EeSpeed", Json::number(ps2EeSpeed)); j.set("ps2Fpu", Json::number(ps2Fpu)); j.set("ps2CycleSkip", Json::number(ps2CycleSkip));
   { Json rb = Json::object(); for (auto& kv : gameReadback) if (kv.second) rb.set(kv.first, Json::number(kv.second)); j.set("gameReadback", rb); }
   { Json vu = Json::object(); for (auto& kv : gameVu0) if (kv.second) vu.set(kv.first, Json::number(kv.second)); j.set("gameVu0", vu); }
@@ -897,7 +897,7 @@ static void applySettingsJson(const Json& v) {
   if (const Json* r = v.get("biosDir")) if (r->isStr() && !r->s.empty()) biosDir = r->s;
   runAhead = pick(v.get("runAhead"), RUN_AHEADS.size(), runAhead); frameDelay = pick(v.get("frameDelay"), FRAME_DELAYS.size(), frameDelay);
   audioBuffer = pick(v.get("audioBuffer"), AUDIO_BUFFERS.size(), audioBuffer); displayMode = pick(v.get("display"), DISPLAY_MODES.size(), displayMode); motionMode = pick(v.get("motion"), 4, motionMode);
-  ffMode = pick(v.get("ffMode"), FF_MODES.size(), ffMode); ffSpeed = pick(v.get("ffSpeed"), FF_SPEEDS.size(), ffSpeed);
+  ffMode = pick(v.get("fastForward"), FF_MODES.size(), ffMode); /* new key: saved "ffMode" was always Off before PS2 had fast-forward */ ffSpeed = pick(v.get("ffSpeed"), FF_SPEEDS.size(), ffSpeed);
   ps2Resolution = pick(v.get("ps2Resolution"), RESOLUTIONS.size(), ps2Resolution);
   ps2EeSpeed = std::min(pick(v.get("ps2EeSpeed"), EE_SPEEDS.size(), ps2EeSpeed), 1);  // (60% and 50% are no longer offered: 75%)
   if (!v.get("ee75") && ps2EeSpeed == 0) ps2EeSpeed = 1;  // 75% became the default (1.0.2); once, for settings saved on the old 100% default
@@ -2985,10 +2985,10 @@ static void runFrame(u64 bits, u64 bits2, bool behindMenu) {
   // Fast-forward (ZR hold or toggle) and rewind (hold ZL); both together open
   // the menu, so each acts only while the other is not held.
   bool both = menuCombo(bits);
-  // ZL/ZR are the PS2's L2/R2, so fast-forward is Minus (Select) + ZR, which the game then does not get.
-  bool zr = (bits & HidNpadButton_Minus) && (bits & HidNpadButton_ZR), zl = false;
+  // ZL/ZR are the PS2's L2/R2, so fast-forward is Plus (Start) + ZR, which the game then does not get.
+  bool zr = (bits & HidNpadButton_Plus) && (bits & HidNpadButton_ZR), zl = false;
   (void)both;
-  if (ffMode && zr) bits &= ~(u64)(HidNpadButton_Minus | HidNpadButton_ZR);
+  if (ffMode && zr) bits &= ~(u64)(HidNpadButton_Plus | HidNpadButton_ZR);
   if (ffMode == 2 && zr && !ffPrevHeld) ffLatched = !ffLatched;
   ffPrevHeld = zr;
   if (ffMode != 2) ffLatched = false;
