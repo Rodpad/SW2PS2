@@ -517,7 +517,7 @@ static string updateAnnounced;
 // our shaders; finds edges by their shape, so edges are smoothed with little blur). Off by default. Applies at
 // once; all games or per game, like the hacks. (The core's FXAA was tried and dropped: SMAA looks better, and
 // the core's FXAA did not reliably reach the frame the front end shows.)
-static const vector<string> AA_MODES = {"Off", "SMAA"};
+static const vector<string> AA_MODES = {"Off", "On"};
 static int aaMode = 0;
 static int autoAa = 0;  // tests ("aa": 0 off, 1 SMAA)
 
