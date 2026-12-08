@@ -218,6 +218,8 @@ static const vector<string> RESOLUTIONS = {"1x (native)", "2x", "3x", "4x"};
 static const char* RESOLUTION_VALUES[4] = {"1x (Native)", "2x", "3x", "4x"};
 static const int RESOLUTION_SCALE[4] = {1, 2, 3, 4};
 static const vector<string> EE_SPEEDS = {"100%", "75%", "60%", "50%"};
+// The speeds players choose from (EE_SPEEDS 0 and 1); 60% and 50% remain for test runs only.
+static const vector<string> EE_SPEED_NAMES = {"Full (100%)", "Optimised (75%)"};
 static const vector<string> FPU_MODES = {"Fast", "Exact"};
 static const vector<string> BLENDING_LEVELS = {"Minimum", "Basic", "Medium", "High", "Full", "Maximum"};
 static std::map<string, int> gameBlending;  // 0 = default, 1-6 = BLENDING_LEVELS
@@ -309,7 +311,7 @@ static const SpeedDefault* speedDefault(const string& name) {
 static int ps2EeSpeedGlobal();
 static int autoRate(const string& name);
 static int effectiveRate(const string& name) {
-  auto it = gameRate.find(name); if (it != gameRate.end() && it->second > 0) return it->second - 1;
+  auto it = gameRate.find(name); if (it != gameRate.end() && it->second > 0) return std::min(it->second - 1, 1);  // (60% and 50% from older settings: 75%)
   return autoRate(name);
 }
 // Games that keep 100% whatever the default: at 75% they show far fewer frames (measured on the
@@ -322,7 +324,7 @@ static int autoRate(const string& name) {
   if (fullSpeedGame(name)) return 0;
   // 75% by default (the global setting); games the community lists or our measurements set lower keep that.
   const SpeedDefault* d = speedDefault(name); int r = d ? std::max(d->rate, ps2EeSpeedGlobal()) : ps2EeSpeedGlobal();
-  return std::min(r, 3);
+  return std::min(r, 1);  // (lists asking for 60% or 50%: Optimised, 75%)
 }
 static int autoSkip(const string& name) { const SpeedDefault* d = speedDefault(name); return d ? std::max(d->skip, ps2CycleSkip) : ps2CycleSkip; }
 // GPU readbacks: Fast unless this game is set to Accurate in the in-game menu (Fast measured as
@@ -369,9 +371,11 @@ static void applyGpuClock(bool gameOn);  // GPU clock for the setting and resolu
 // Advanced options: hidden by default, leaving what a console's own emulator offers.
 static bool showAdvanced = false;  // default: hidden (also after Reset all settings)
 static const vector<string> ADVANCED_SETTINGS = {"Debug logging", "Emulated CPU speed (next start)", "CPU boost mode (next start)", "Switch 2 CPU clock (next start)", "GPU clock", "Scale", "Overscan", "Signal", "Curvature", "Corner radius", "Corner softness", "Vignette strength", "Vignette size",
-    "Brightness boost", "Stats", "Run-ahead", "Frame delay (60 Hz)", "Audio buffer", "Display", "Fast-forward speed", "In-game menu background", "Audio filter", "Turbo speed"};
+    "Brightness boost", "Stats", "Run-ahead", "Frame delay (60 Hz)", "Audio buffer", "Display", "Fast-forward speed", "In-game menu background", "Audio filter", "Turbo speed",
+    "Force widescreen (where supported)", "Force progressive scan (where supported)", "Emulated CPU cycle skip (next start)"};
 static const vector<string> ADVANCED_MENU = {"Run-ahead", "Stats", "Switch 2 CPU clock", "GPU clock", "Scale", "Overscan", "Signal", "Curvature", "Corner radius", "Corner softness", "Vignette strength", "Blending accuracy",
-    "Vignette size", "Brightness boost", "Settings for", "Resolution"};
+    "Vignette size", "Brightness boost", "Settings for", "Resolution",
+    "Force widescreen (where supported)", "Force progressive scan (where supported)", "PS2 CPU cycle skip", "GPU readbacks", "VU0 timing"};
 static int cornerRadius = 0, cornerSoftness = 1, vignette = 0, vignetteSize = 0, curvature = 0, shader = 6, signalMode = 0, boost = 0;
 // Effects belonging to the no-border mode are kept independently of presets.
 struct NoBorderEffects { int corner, softness, vignette, vignetteSize, curve; };
@@ -877,7 +881,7 @@ static void applySettingsJson(const Json& v) {
   audioBuffer = pick(v.get("audioBuffer"), AUDIO_BUFFERS.size(), audioBuffer); displayMode = pick(v.get("display"), DISPLAY_MODES.size(), displayMode); motionMode = pick(v.get("motion"), 4, motionMode);
   ffMode = pick(v.get("ffMode"), FF_MODES.size(), ffMode); ffSpeed = pick(v.get("ffSpeed"), FF_SPEEDS.size(), ffSpeed);
   ps2Resolution = pick(v.get("ps2Resolution"), RESOLUTIONS.size(), ps2Resolution);
-  ps2EeSpeed = pick(v.get("ps2EeSpeed"), EE_SPEEDS.size(), ps2EeSpeed);
+  ps2EeSpeed = std::min(pick(v.get("ps2EeSpeed"), EE_SPEEDS.size(), ps2EeSpeed), 1);  // (60% and 50% are no longer offered: 75%)
   if (!v.get("ee75") && ps2EeSpeed == 0) ps2EeSpeed = 1;  // 75% became the default (1.0.2); once, for settings saved on the old 100% default
   ps2Fpu = pick(v.get("ps2Fpu"), FPU_MODES.size(), ps2Fpu);
   ps2CycleSkip = pick(v.get("ps2CycleSkip"), CYCLE_SKIPS.size(), ps2CycleSkip);
@@ -2298,9 +2302,10 @@ static vector<MenuItem> menuItemsFor(int cat, bool adv) {
       opt("Sharp 2D", [] { return OFF_ON; }, [] { return sharp2d ? 1 : 0; }, [](int v) { sharp2d = v != 0; },
           [] { pictureChanged(); showToast(string(sharp2d ? "On" : "Off") + (running->perGame ? " for this game" : " for all games") + " from the next start (at 2x and above)", 4000); }),
       // These apply at once (the core recompiles: a short hitch); saved for this game.
-      opt("PS2 CPU speed", [] { vector<string> a = {"Auto (" + EE_SPEEDS[autoRate(running->name)] + ")"}; for (auto& x : EE_SPEEDS) a.push_back(x); return a; },
-          [] { auto it = gameRate.find(running->name); return it == gameRate.end() ? 0 : it->second; },
-          [](int v) { gameRate[running->name] = v; },
+      // Choices: Auto, Optimised (75%), Full (100%); stored as gameRate 0, 2, 1 (EE_SPEEDS index + 1).
+      opt("PS2 CPU speed", [] { return vector<string>{"Auto (" + EE_SPEED_NAMES[autoRate(running->name)] + ")", EE_SPEED_NAMES[1], EE_SPEED_NAMES[0]}; },
+          [] { auto it = gameRate.find(running->name); const int r = it == gameRate.end() ? 0 : it->second; return r == 0 ? 0 : r == 1 ? 2 : 1; },
+          [](int v) { gameRate[running->name] = v == 0 ? 0 : v == 1 ? 2 : 1; },
           [] { saveSettings(); applyRateLive(); }),
       opt("PS2 CPU cycle skip", [] { vector<string> a = {"Auto (" + CYCLE_SKIPS[autoSkip(running->name)] + ")"}; for (auto& x : CYCLE_SKIPS) a.push_back(x); return a; },
           [] { auto it = gameSkip.find(running->name); return it == gameSkip.end() ? 0 : it->second; },
@@ -2374,12 +2379,15 @@ static vector<MenuItem> menuItemsFor(int cat, bool adv) {
     auto catOf = [](const string& l) { return contains(EMU, l) ? 1 : contains(PIC, l) ? 2 : contains(EFFECTS, l) ? 3 : contains(CTL, l) ? 4 : 0; };
     const bool multitap = running && multitapFor(running->name);
     for (auto& m : items) if ((!running->bios || (m.label != "Reset game settings" && m.label != "Save state" && m.label != "Load state" && m.label != "Cheats..." && m.label != "Force widescreen (where supported)" && m.label != "Force progressive scan (where supported)" && m.label != "Sharp 2D" && m.label != "Settings for" && m.label != "PS2 CPU speed" && m.label != "PS2 CPU cycle skip" && m.label != "GPU readbacks" && m.label != "Blending accuracy" && m.label != "Resolution" && m.label != "Player 1 buttons" && m.label != "Player 2 buttons" && m.label != "Player 3 buttons" && m.label != "Player 4 buttons" && m.label != "Reset buttons to standard" && m.label != "Multitap (players 3-4)")) && m.label != "Run-ahead" &&
-                             (multitap || (m.label != "Player 3 buttons" && m.label != "Player 4 buttons")) && (adv || !contains(ADVANCED_MENU, m.label)) && catOf(m.label) == cat) kept.push_back(m);
+                             (multitap || (m.label != "Player 3 buttons" && m.label != "Player 4 buttons")) && (adv || !contains(ADVANCED_MENU, m.label)) && (catOf(m.label) == cat || (cat == 3 && m.label == "Settings for"))) kept.push_back(m);
     items = kept;
   }
   static const vector<string> biosGameOrder = {"Resume", "Exit BIOS", "Reset", "Save screenshot", "Advanced options"};
   orderMenuItems(items, running->bios && cat == 0 ? biosGameOrder : menuPriority(cat == 3 ? 2 : cat == 4 ? 3 : cat, false));
-  if (cat == 2) { auto it = std::find_if(items.begin(), items.end(), [](const MenuItem& item) { return item.label == "TV border"; }); if (it != items.end()) std::rotate(items.begin(), it, it + 1); }
+  for (const char* first : {"TV border", "Settings for"}) {  // "Settings for" heads Picture and Effects, TV border next
+    auto it = std::find_if(items.begin(), items.end(), [&](const MenuItem& item) { return item.label == first; });
+    if (it != items.end()) std::rotate(items.begin(), it, it + 1);
+  }
   return items;
 }
 // The fixed number of rows the tabbed menu is sized for: its largest category with every
@@ -2523,7 +2531,7 @@ static vector<SettingItem> settingsItems() {
       {"Force widescreen (where supported)", [] { return OFF_ON; }, [] { return widescreenHack ? 1 : 0; }, [](int v) { widescreenHack = v != 0; }},
       {"Force progressive scan (where supported)", [] { return OFF_ON; }, [] { return progressiveHack ? 1 : 0; }, [](int v) { progressiveHack = v != 0; }},
       {"Sharp 2D", [] { return OFF_ON; }, [] { return sharp2d ? 1 : 0; }, [](int v) { sharp2d = v != 0; }},
-      {"Emulated CPU speed (next start)", [] { return EE_SPEEDS; }, [] { return ps2EeSpeed; }, [](int v) { ps2EeSpeed = v; }},
+      {"Emulated CPU speed (next start)", [] { return vector<string>{EE_SPEED_NAMES[1], EE_SPEED_NAMES[0]}; }, [] { return ps2EeSpeed == 0 ? 1 : 0; }, [](int v) { ps2EeSpeed = v == 0 ? 1 : 0; }},
       {"Emulated CPU cycle skip (next start)", [] { return CYCLE_SKIPS; }, [] { return ps2CycleSkip; }, [](int v) { ps2CycleSkip = v; }},
       {"Vibration", [] { return VIB_LEVELS; }, [] { return vibLevel; }, [](int v) { vibLevel = v; }},
       {"Pair controllers", [] { return vector<string>{"Press {A}"}; }, [] { return 0; }, [](int) { if (settingsByA) pairControllers(); }},
@@ -5056,6 +5064,7 @@ int main(int argc, char** argv) {
     // Save screenshot: only once the in-game and cycle menus have fully faded out,
     // so the capture shows the game alone (checked before drawing this frame).
     const bool overlaysGone = menuFade.alpha() <= 0 && cycleFade.alpha() <= 0;
+    toastRaise = mode == "cycle" || cycleFade.alpha() > 0 ? 72 : 0;  // (messages go above the cycle menu, not over it)
     drawScene();
     if (captureRequested && ((mode == "running" && overlaysGone) || autoTest)) {  // (tests also capture the menu)
       captureRequested = false;
