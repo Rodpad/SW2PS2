@@ -595,15 +595,20 @@ static const Ps2Button PS2_BUTTONS[16] = {
     {"Start", 3, 10}, {"Select", 2, 11}, {"D-pad up", 4, 13}, {"D-pad down", 5, 15}, {"D-pad left", 6, 12}, {"D-pad right", 7, 14}};
 static int padMap[4][16];  // players 1-4 (3-4 only with the Multitap)
 // Per-game layouts, made from the in-game menu: a game listed here uses its own instead of padMap.
-struct GamePadMap { int m[4][16]; u64 ff[4]; };
+// Turbo Cross / Circle / Square / Triangle (PS2_BUTTONS 0-3), per player: the Switch button that
+// presses it repeatedly at the Turbo speed, or -1 for none (the default).
+static const int NTURBO = 4;
+static int turboMap[4][NTURBO] = {{-1, -1, -1, -1}, {-1, -1, -1, -1}, {-1, -1, -1, -1}, {-1, -1, -1, -1}};
+struct GamePadMap { int m[4][16]; u64 ff[4]; int t[4][NTURBO]; };
 static std::map<string, GamePadMap> gamePadMaps;
 // The Multitap (players 3-4): Settings' default, and a game's own choice from the in-game menu.
 static bool multitapDefault = false;
 static std::map<string, bool> gameMultitap;
 static bool multitapFor(const string& name) { auto it = gameMultitap.find(name); return it != gameMultitap.end() ? it->second : multitapDefault; }
-static void resetPadMap(int player) { for (int i = 0; i < 16; i++) padMap[player][i] = PS2_BUTTONS[i].def; ffMap[player] = FF_BUTTONS_DEFAULT; }
+static void resetPadMap(int player) { for (int i = 0; i < 16; i++) padMap[player][i] = PS2_BUTTONS[i].def; ffMap[player] = FF_BUTTONS_DEFAULT; for (int i = 0; i < NTURBO; i++) turboMap[player][i] = -1; }
 static bool padMapIsDefault(int player) { for (int i = 0; i < 16; i++) if (padMap[player][i] != PS2_BUTTONS[i].def) return false; return true; }
 static bool ffMapIsDefault(int player) { return ffMap[player] == FF_BUTTONS_DEFAULT; }
+static bool turboMapIsDefault(int player) { for (int i = 0; i < NTURBO; i++) if (turboMap[player][i] >= 0) return false; return true; }
 // The Switch inputs a mapping can use: buttons (bits 0-15), each stick's four directions (16-23, as the
 // system reports them past its threshold), and the Joy-Cons' SL / SR (24-27).
 static const u64 MAPPABLE = 0xFFFFFFull | (0xFull << 24);
@@ -870,6 +875,9 @@ static Json settingsJson(const GameVals& g) {
     Json rs = Json::object(); for (auto& kv : gameRes) if (kv.second) rs.set(kv.first, Json::number(kv.second)); j.set("gameRes", rs); j.set("res1x", Json::boolean(true)); j.set("updateChannel", Json::number(updateChannel)); j.set("autoUpdateCheck", Json::number(autoUpdateCheck)); j.set("updateAnnounced", Json::string(updateAnnounced)); j.set("res3x", Json::boolean(true)); j.set("debugLog", Json::boolean(debugLog)); j.set("touch", Json::boolean(touchControls)); j.set("menuButton", Json::number(menuButtonMode)); j.set("detailsPanel", Json::boolean(detailsPanel)); j.set("gridView", Json::boolean(gridView)); j.set("artAsked", Json::boolean(artAsked)); j.set("gameTitles", Json::boolean(gameTitles)); j.set("theme", Json::number(themeIndex)); j.set("themeName", Json::string(THEMES[themeIndex].name));
     for (int pl = 0; pl < 4; pl++) { Json m = Json::array(); for (int i = 0; i < 16; i++) m.a.push_back(Json::number(padMap[pl][i])); j.set("padMap" + std::to_string(pl + 1), m); }
     { Json f = Json::array(); for (int pl = 0; pl < 4; pl++) f.a.push_back(Json::number((double)ffMap[pl])); j.set("ffMap", f); }
+    auto turboJson = [](const int (&t)[4][NTURBO]) { Json a = Json::array(); for (int pl = 0; pl < 4; pl++) { Json m = Json::array(); for (int i = 0; i < NTURBO; i++) m.a.push_back(Json::number(t[pl][i])); a.a.push_back(m); } return a; };
+    j.set("turboMap", turboJson(turboMap));
+    { Json g = Json::object(); for (auto& kv : gamePadMaps) g.set(kv.first, turboJson(kv.second.t)); j.set("gameTurboMaps", g); }
     { Json g = Json::object(); for (auto& kv : gamePadMaps) { Json f = Json::array(); for (int pl = 0; pl < 4; pl++) f.a.push_back(Json::number((double)kv.second.ff[pl])); g.set(kv.first, f); } j.set("gameFfMaps", g); }
     j.set("multitap", Json::boolean(multitapDefault));
     { Json g = Json::object(); for (auto& kv : gameMultitap) g.set(kv.first, Json::boolean(kv.second)); j.set("gameMultitap", g); }
@@ -959,12 +967,20 @@ static void applySettingsJson(const Json& v) {
   auto ffPick = [](const Json& n, u64 def) -> u64 {  // one button or two (0: none)
     if (!n.isNum()) return def; const u64 m = (u64)n.n; return (m & ~MAPPABLE) || __builtin_popcountll(m) > 2 ? def : m; };
   if (const Json* f = v.get("ffMap")) if (f->isArr() && f->a.size() == 4) for (int pl = 0; pl < 4; pl++) ffMap[pl] = ffPick(f->a[pl], FF_BUTTONS_DEFAULT);
+  auto turboPick = [](const Json* a, int (&t)[4][NTURBO]) {  // 4 players x NTURBO Switch bits (-1: none)
+    if (!a || !a->isArr() || a->a.size() != 4) return;
+    for (int pl = 0; pl < 4; pl++) if (a->a[pl].isArr() && a->a[pl].a.size() == NTURBO)
+      for (int i = 0; i < NTURBO; i++) { const Json& n = a->a[pl].a[i]; const int b = n.isNum() ? (int)n.n : -1; t[pl][i] = (b >= 0 && b < 28 && (MAPPABLE >> b & 1)) ? b : -1; }
+  };
+  turboPick(v.get("turboMap"), turboMap);
   gamePadMaps.clear();
   if (const Json* g = v.get("gamePadMaps")) if (g->type == Json::OBJ)
     for (auto& kv : g->o) if (kv.second.isArr() && (kv.second.a.size() == 2 || kv.second.a.size() == 4)) {
       GamePadMap gm; bool ok = true;
       for (int pl = 2; pl < 4; pl++) memcpy(gm.m[pl], padMap[pl], sizeof gm.m[pl]);  // (older saves: players 1-2 only)
       memcpy(gm.ff, ffMap, sizeof gm.ff);
+      memcpy(gm.t, turboMap, sizeof gm.t);
+      if (const Json* gt = v.get("gameTurboMaps")) turboPick(gt->get(kv.first), gm.t);
       if (const Json* gf = v.get("gameFfMaps")) if (const Json* f = gf->get(kv.first)) if (f->isArr() && f->a.size() == 4)
         for (int pl = 0; pl < 4; pl++) gm.ff[pl] = ffPick(f->a[pl], ffMap[pl]);
       for (int pl = 0; pl < (int)kv.second.a.size() && ok; pl++) {
@@ -2120,6 +2136,12 @@ static void setPs2Pad(int player, u64 held, bool blank) {
     else if (st == HidNpadStyleTag_NpadJoyRight) map = JOY_RIGHT_MAP;
   }
   for (int i = 0; i < 16; i++) { const int b = map[i]; if (b >= 0 && (held & (1ull << b))) p.buttons |= 1u << PS2_BUTTONS[i].id; }
+  {  // turbo buttons: pressed on alternate halves of the Turbo speed's period while held
+    const int* tmap = turboMap[player];
+    if (running) { auto g = gamePadMaps.find(running->name); if (g != gamePadMaps.end()) tmap = g->second.t[player]; }
+    const bool on = (turbo % TURBO_PERIOD[turboRate]) * 2 < TURBO_PERIOD[turboRate];
+    for (int i = 0; i < NTURBO; i++) { const int b = tmap[i]; if (on && b >= 0 && (held & (1ull << b))) p.buttons |= 1u << PS2_BUTTONS[i].id; }
+  }
   HidAnalogStickState l = padGetStickPos(padStates[player], 0), r = padGetStickPos(padStates[player], 1);
   {  // a single Joy-Con held sideways: its stick, turned upright, is the PS2's left stick
     const u32 st = padGetStyleSet(padStates[player]);
@@ -2520,8 +2542,10 @@ static void openFolderPicker(bool bios = false) {
 // One PS2 button at a time: the player presses the Switch button they want on their controller, or
 // waits REMAP_WAIT_MS to leave it unmapped; then Save / Start again / Cancel.
 static const double REMAP_WAIT_MS = 4000;
-static int remapWho = 0, remapStep = 0, remapPick = 0, remapNew[16];
-static const int REMAP_STEPS = 17;  // the 16 PS2 buttons, then fast-forward (one button or two together)
+static int remapWho = 0, remapStep = 0, remapPick = 0, remapNew[16], remapNewTurbo[NTURBO];
+// The 16 PS2 buttons, then fast-forward (one button or two together), then the turbo buttons.
+static const int REMAP_FF = 16, REMAP_TURBO = 17, REMAP_STEPS = REMAP_TURBO + NTURBO;
+static string remapStepName(int i) { return i < 16 ? PS2_BUTTONS[i].name : i == REMAP_FF ? "Fast-forward" : "Turbo " + string(PS2_BUTTONS[i - REMAP_TURBO].name); }
 static u64 remapNewFf = 0, remapFfSeen = 0;
 static bool remapForGame = false;  // opened from the in-game menu: saves this game's own layout, returns to the menu
 static double remapDeadline = 0;
@@ -2530,6 +2554,7 @@ static void openRemap(int player, bool forGame) {
   remapForGame = forGame && running;
   remapWho = player; remapStep = 0; remapPick = 0; remapWaitRelease = true;
   for (int i = 0; i < 16; i++) remapNew[i] = -1;
+  for (int i = 0; i < NTURBO; i++) remapNewTurbo[i] = -1;
   remapNewFf = remapFfSeen = 0;
   remapDeadline = nowMs() + REMAP_WAIT_MS;
   mode = "remap";
@@ -2595,11 +2620,11 @@ static vector<SettingItem> settingsItems() {
       {"Emulated CPU cycle skip (next start)", [] { return CYCLE_SKIPS; }, [] { return ps2CycleSkip; }, [](int v) { ps2CycleSkip = v; }},
       {"Vibration", [] { return VIB_LEVELS; }, [] { return vibLevel; }, [](int v) { vibLevel = v; }},
       {"Pair controllers", [] { return vector<string>{"Press {A}"}; }, [] { return 0; }, [](int) { if (settingsByA) pairControllers(); }},
-      {"Player 1 buttons", [] { return vector<string>{padMapIsDefault(0) && ffMapIsDefault(0) ? "Standard - {A} to remap" : "Custom - {A} to remap"}; }, [] { return 0; }, [](int) { if (settingsByA) openRemap(0, false); }},
-      {"Player 2 buttons", [] { return vector<string>{padMapIsDefault(1) && ffMapIsDefault(1) ? "Standard - {A} to remap" : "Custom - {A} to remap"}; }, [] { return 0; }, [](int) { if (settingsByA) openRemap(1, false); }},
+      {"Player 1 buttons", [] { return vector<string>{padMapIsDefault(0) && ffMapIsDefault(0) && turboMapIsDefault(0) ? "Standard - {A} to remap" : "Custom - {A} to remap"}; }, [] { return 0; }, [](int) { if (settingsByA) openRemap(0, false); }},
+      {"Player 2 buttons", [] { return vector<string>{padMapIsDefault(1) && ffMapIsDefault(1) && turboMapIsDefault(1) ? "Standard - {A} to remap" : "Custom - {A} to remap"}; }, [] { return 0; }, [](int) { if (settingsByA) openRemap(1, false); }},
       {"Multitap (players 3-4)", [] { return OFF_ON; }, [] { return multitapDefault ? 1 : 0; }, [](int v) { multitapDefault = v != 0; rebuildSettings(); }},
-      {"Player 3 buttons", [] { return vector<string>{padMapIsDefault(2) && ffMapIsDefault(2) ? "Standard - {A} to remap" : "Custom - {A} to remap"}; }, [] { return 0; }, [](int) { if (settingsByA) openRemap(2, false); }},
-      {"Player 4 buttons", [] { return vector<string>{padMapIsDefault(3) && ffMapIsDefault(3) ? "Standard - {A} to remap" : "Custom - {A} to remap"}; }, [] { return 0; }, [](int) { if (settingsByA) openRemap(3, false); }},
+      {"Player 3 buttons", [] { return vector<string>{padMapIsDefault(2) && ffMapIsDefault(2) && turboMapIsDefault(2) ? "Standard - {A} to remap" : "Custom - {A} to remap"}; }, [] { return 0; }, [](int) { if (settingsByA) openRemap(2, false); }},
+      {"Player 4 buttons", [] { return vector<string>{padMapIsDefault(3) && ffMapIsDefault(3) && turboMapIsDefault(3) ? "Standard - {A} to remap" : "Custom - {A} to remap"}; }, [] { return 0; }, [](int) { if (settingsByA) openRemap(3, false); }},
       {"Reset button mapping", [] { return vector<string>{resetMapArmed ? "Press {A} again to confirm" : "Press {A}"}; }, [] { return 0; },
        [](int) { if (!settingsByA) return; if (!resetMapArmed) { resetMapArmed = true; return; }
                  resetMapArmed = false; for (int pl = 0; pl < 4; pl++) resetPadMap(pl); saveSettings(); showToast("All players back on the standard layout", 2500); }},
@@ -2771,7 +2796,7 @@ static void drawFolderPicker() {
   scrollbar(cx + listW + 8 - (barW() - 8) / 2, cy, listH, total, vis, pickTop, &pickTop);
 }
 static void drawRemap() {
-  const float winW = 640, padX = 20, padY = 18, innerW = winW - 2 * padX, rowH = 34;
+  const float winW = 640, padX = 20, padY = 18, innerW = winW - 2 * padX, rowH = 30;
   const bool done = remapStep >= REMAP_STEPS, connected = padConnected(remapWho);
   const float listH = REMAP_STEPS * rowH + 12;
   const float winH = padY * 2 + 34 + 12 + 30 + listH + 12 + btnH();
@@ -2784,10 +2809,10 @@ static void drawRemap() {
   if (!connected) addHit(0, 0, gfx::UI_W, gfx::UI_H, [] { touchPress |= B_B; });
   if (!connected) hint = "No controller for player " + std::to_string(remapWho + 1) + " (connect one with Pair controllers). {B}: back";
   else if (!done && remapWaitRelease) hint = "Let go of all buttons...";
-  else if (!done && remapStep == 16 && remapFfSeen) hint = "Let go to use " + ffButtonsName(remapFfSeen) + " for fast-forward";
-  else if (!done && remapStep == 16) hint = "Hold one button or two for fast-forward, then let go; or wait " +
+  else if (!done && remapStep == REMAP_FF && remapFfSeen) hint = "Let go to use " + ffButtonsName(remapFfSeen) + " for fast-forward";
+  else if (!done && remapStep == REMAP_FF) hint = "Hold one button or two for fast-forward, then let go; or wait " +
                          std::to_string(std::max(1, (int)ceil((remapDeadline - nowMs()) / 1000))) + " s for none";
-  else if (!done) hint = "Press the button for " + string(PS2_BUTTONS[remapStep].name) + ", or wait " +
+  else if (!done) hint = "Press the button for " + remapStepName(remapStep) + ", or wait " +
                          std::to_string(std::max(1, (int)ceil((remapDeadline - nowMs()) / 1000))) + " s to leave it unmapped";
   else hint = "Save this layout?";
   textMid(gfx::ellipsize(hint, innerW, 18), cx, cy, 26, 18, col(C_TEXT));
@@ -2797,11 +2822,12 @@ static void drawRemap() {
     const float rx = cx + 6, ry = cy + 6 + i * rowH, rw = innerW - 12;
     const bool current = connected && !done && i == remapStep;
     if (current) { gfx::rect(rx, ry, rw, rowH, col(C_SEL), 6); gfx::rect(rx, ry, 4, rowH, col(C_ACCENT), 2); }
-    textMid(i < 16 ? PS2_BUTTONS[i].name : "Fast-forward", rx + 16, ry, rowH, 18, col(C_TEXT));
+    textMid(remapStepName(i), rx + 16, ry, rowH, 18, col(C_TEXT));
     const u32 style = connected ? padGetStyleSet(padStates[remapWho]) : 0;
-    const bool unmapped = i < 16 ? remapNew[i] < 0 : !remapNewFf;
-    string v = i < remapStep ? (unmapped ? "Not mapped" : i < 16 ? inputName(remapNew[i], style) : ffButtonsName(remapNewFf))
-             : current ? (i == 16 && remapFfSeen ? ffButtonsName(remapFfSeen) : "...") : "";
+    const int bit = i < 16 ? remapNew[i] : i >= REMAP_TURBO ? remapNewTurbo[i - REMAP_TURBO] : -1;
+    const bool unmapped = i == REMAP_FF ? !remapNewFf : bit < 0;
+    string v = i < remapStep ? (unmapped ? "Not mapped" : i == REMAP_FF ? ffButtonsName(remapNewFf) : inputName(bit, style))
+             : current ? (i == REMAP_FF && remapFfSeen ? ffButtonsName(remapFfSeen) : "...") : "";
     if (!v.empty()) { float w = gfx::textWidth(v, 18); textMid(v, rx + rw - 12 - w, ry, rowH, 18, col(i < remapStep && unmapped ? C_DIM : C_TEXT)); }
   }
   cy += listH + 12;
@@ -3996,7 +4022,7 @@ static void handleUi(u64 bits) {
       if (!padConnected(remapWho)) { if (pressed & B_B) mode = remapForGame ? "menu" : "settings"; return; }
       const u64 held = padGetButtons(padStates[remapWho]) & MAPPABLE;
       if (remapWaitRelease) { if (!held) { remapWaitRelease = false; remapDeadline = t + REMAP_WAIT_MS; } return; }
-      if (remapStep == 16) {  // fast-forward: every button held together, kept when all are let go
+      if (remapStep == REMAP_FF) {  // fast-forward: every button held together, kept when all are let go
         if (held) { remapFfSeen |= held; return; }
         if (remapFfSeen) {
           if (__builtin_popcountll(remapFfSeen) > 2) { showToast("Fast-forward: use one button, or two together", 2500); remapFfSeen = 0; remapDeadline = t + REMAP_WAIT_MS; return; }
@@ -4005,11 +4031,13 @@ static void handleUi(u64 bits) {
         if (t >= remapDeadline) { remapNewFf = 0; remapStep++; }
         return;
       }
-      if (held) {  // this button now presses this PS2 button (and no other)
+      int& slot = remapStep < 16 ? remapNew[remapStep] : remapNewTurbo[remapStep - REMAP_TURBO];
+      if (held) {  // this button now presses this PS2 button or turbo button (and no other)
         const int b = __builtin_ctzll(held);
         for (int i = 0; i < 16; i++) if (remapNew[i] == b) remapNew[i] = -1;
-        remapNew[remapStep++] = b; remapWaitRelease = true;
-      } else if (t >= remapDeadline) { remapNew[remapStep++] = -1; remapDeadline = t + REMAP_WAIT_MS; }  // skipped: unmapped
+        for (int i = 0; i < NTURBO; i++) if (remapNewTurbo[i] == b) remapNewTurbo[i] = -1;
+        slot = b; remapStep++; remapWaitRelease = true;
+      } else if (t >= remapDeadline) { slot = -1; remapStep++; remapDeadline = t + REMAP_WAIT_MS; }  // skipped: unmapped
       return;
     }
     if (ev.up) remapPick = (remapPick + 2) % 3;
@@ -4020,9 +4048,9 @@ static void handleUi(u64 bits) {
       if (remapPick == 0) {
         if (remapForGame) {  // this game's own layout (the other player's starts as the Settings one)
           auto it = gamePadMaps.find(running->name);
-          if (it == gamePadMaps.end()) { GamePadMap gm; memcpy(gm.m, padMap, sizeof gm.m); memcpy(gm.ff, ffMap, sizeof gm.ff); it = gamePadMaps.emplace(running->name, gm).first; }
-          memcpy(it->second.m[remapWho], remapNew, sizeof remapNew); it->second.ff[remapWho] = remapNewFf;
-        } else { memcpy(padMap[remapWho], remapNew, sizeof remapNew); ffMap[remapWho] = remapNewFf; }
+          if (it == gamePadMaps.end()) { GamePadMap gm; memcpy(gm.m, padMap, sizeof gm.m); memcpy(gm.ff, ffMap, sizeof gm.ff); memcpy(gm.t, turboMap, sizeof gm.t); it = gamePadMaps.emplace(running->name, gm).first; }
+          memcpy(it->second.m[remapWho], remapNew, sizeof remapNew); it->second.ff[remapWho] = remapNewFf; memcpy(it->second.t[remapWho], remapNewTurbo, sizeof remapNewTurbo);
+        } else { memcpy(padMap[remapWho], remapNew, sizeof remapNew); ffMap[remapWho] = remapNewFf; memcpy(turboMap[remapWho], remapNewTurbo, sizeof remapNewTurbo); }
         saveSettings();
         showToast("Player " + std::to_string(remapWho + 1) + (remapForGame ? " buttons saved for this game" : " buttons saved"), 2500);
         mode = remapForGame ? "menu" : "settings";
