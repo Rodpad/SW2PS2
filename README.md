@@ -16,17 +16,29 @@ folders can be changed in Settings -> App. The app keeps its own files in `/swit
 
 <img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/47540bdc-5e51-485d-b11b-4811203b4424" />
 
+### Updating
+
+SW2PS2 checks for a new version each time you open it, as long as your Switch 2 is
+connected to the internet. When one is available, you can download and install it
+right there in the app, and it restarts on the new version.
+
+You can also check yourself at any time: go to **Settings → App → Check for updates**.
+In the same place you can choose **Stable** (tested releases) or **Preview** (new
+features earlier), and turn the check at launch on or off.
+
+Your settings, saves, save states and play time are never touched by an update.
+
+If your copy is older and can't update itself, download `sw2ps2.nro` from the
+[latest release](https://github.com/Rodpad/SW2PS2/releases/latest) and copy it over
+`/switch/sw2ps2/sw2ps2.nro` on your SD card (close SW2PS2 first if you copy it over FTP).
+
 ## Features
 
 ### Games
-- **Box art browsing, scraped on the console:** browse your games as a grid of box covers or as a
-  list, with a details panel showing the box in 3D (front, back and sides; drag to turn it), the
-  title, publisher, year, genre, region and description. Box art and details are downloaded on
-  the console from [ScreenScraper](https://www.screenscraper.fr), with no account needed and no PC
-  required (Settings -> App -> Download missing box art and descriptions; the app offers it the first
-  time games have none). Four views (List, List & details, Grid, Grid & details) on the right stick
-  press. Games are matched by their disc serial (`.iso` and `.cue`/`.bin`); with details downloaded,
-  the list shows each game's proper title.
+- **Browse your collection** as a list or a grid, with favourites, recent games, search and
+  sorting. Download cover art and game details from [ScreenScraper](https://www.screenscraper.fr)
+  directly on your Switch 2. In the details view, turn the 3D box with the right stick or by touch.
+  Press the right stick to change views.
 - **Game list** with All / Favourites / Recent tabs (L / R). Games are found in the games
   folder and any folders inside it: `.iso`, `.chd`, `.cso`, `.zso`, `.ciso`, `.gz`, `.m3u`, and `.cue` with its
   `.bin`. Split ISO images are also supported: a `Game.iso` folder containing `00`, `01`, and so on;
@@ -49,49 +61,36 @@ folders can be changed in Settings -> App. The app keeps its own files in `/swit
 - **UI size:** Normal (larger rows and text, easier to tap; the default) or Compact, in
   Settings -> App.
 - **Themes:** Dark, Light, Black, Blue, Purple, Red, Green, Orange, Retro and Retro Colour.
-- **Updates from inside the app:** Settings -> App -> Check for updates downloads the newest version from
-  GitHub, installs it and restarts. Updates: Stable (tested versions) or Preview (new features first).
 - **Built-in speed settings** for demanding games, measured on the Switch 2 or taken from the
   community AetherSX2/NetherSX2 lists, so most games start well without tuning.
+- **Fast-forward:** hold **Plus + ZR** to speed the game up (or set it to toggle, under
+  Controls). Pick the game speed in Settings → Emulation, from 1.5x to 4x. The left stick stays free,
+  so you can keep moving while you fast-forward.
 
 ### In-game menu
-Opened with L + R + L3 + R3 (SL + SR + stick press on a single Joy-Con), in tabs:
-- **Game:** resume, save and load state (several slots), save screenshot, cheats, reset, quit. Quitting
-  makes a Quick-resume save, which can load by itself the next time the game starts.
-- **Emulation**, applied straight away: PS2 CPU speed and cycle skip, GPU readbacks
-  (Accurate / Fast), VU0 timing (Fast / Accurate), Switch 2 CPU and GPU clocks (advanced options; the GPU clock's
-  Auto runs it at its maximum above 1x, where the GPU is the limit), internal resolution (1x to 4x; 3x is supersampling on a 1080 screen, for clean edges),
-  and a stats overlay (FPS, full statistics, or with a frame-time graph). Games that switch to an HD
-  mode (720p or 1080i, such as Gran Turismo 4) show at 16:9. 1x is the game's own picture as the PS2
-  sends it (Gran Turismo 4's 1080i is 576x960, stretched to the screen); 2x resolves all 1080 lines and
-  is sharper; 3x and 4x render at 2x there, as an HD picture above 2x is too big to show.
-- **Picture:** aspect ratio (4:3, 16:9, stretch, 1:1), integer or fit scaling, overscan cropping,
-  shaders (sharp bilinear, Scale2x, LCD grid, and CRT shaders: CRT-Geom, CRT-Lottes, zfast CRT,
-  CRT-Easymode, CRT-Aperture, CRT-Royale), signal look (RGB, composite, composite with dot
-  crawl, S-Video), brightness boost, screen curvature (Very light to Strong), rounded corners with soft edges, and vignette.
-  Anti-aliasing (Off / SMAA, applied at once): SMAA (Jimenez et al.) finds stair-stepped edges by
-  their shape and smooths them with little blur, at little cost. Off by default. For the cleanest edges, a higher
-  internal resolution works as supersampling. Three options, off by default, from the game's next start: **Force widescreen (where supported)** (the
-  game's 16:9 patch, and a 16:9 picture), **Force progressive scan (where supported)** (games with a
-  no-interlacing patch draw whole frames instead of alternate lines) and **Sharp 2D** (at 2x and above, 2D drawn
-  straight from a texture, such as menu text and HUDs, is sampled on the PS2's own pixel grid, so it no longer picks up
-  thin lines from the graphics beside it). Like the other picture settings, these four are set for all games
-  in Settings -> Picture, or for one game in the in-game menu ("Settings for: This game").
-- **Controls:** see below.
 
-The menu can pause the game (optional). The game behind the menu is blurred by default, or can be dimmed or left as it is; on the Picture and Effects tabs it always shows clearly, so you can see your changes. Less common options appear with
-Settings -> App -> Advanced options.
+Open the menu while playing with **L + R + L3 + R3**, or with **SL + SR + stick
+press** on a single Joy-Con.
 
-The in-game Emulation tab also offers per-game **Blending accuracy** with Advanced options
-shown. The default follows PCSX2's game database: each game gets the level it recommends
-(and any limit it sets), and Basic where it names none. Choosing a level overrides that for
-the game. Lower levels may change visual effects; higher ones can cost speed, mainly at higher
-resolutions.
+- **Game:** save or load a state, take a screenshot, use cheats, reset or quit.
+  Quitting creates a Quick-resume save that you can load the next time you play.
+- **Emulation:** adjust performance settings, internal resolution and the on-screen
+  statistics. Higher resolutions can make games look sharper and may need more
+  processing power. Games with an HD display mode are shown in widescreen.
+- **Picture:** adjust the aspect ratio, scaling, overscan, filters, brightness and
+  screen shape. Anti-aliasing can smooth jagged edges. You can also enable supported
+  widescreen and progressive-scan patches, or Sharp 2D for clearer menus and HUDs.
+  These three options take effect the next time the game starts.
+- **Controls:** customise the controller layout for the game.
 
-**VU0 timing** is Fast by default: each VU0 microprogram runs on as soon as the game starts it,
-instead of in many small steps alongside the main CPU. This keeps games that use VU0 heavily at
-full speed (Tekken Tag Tournament's fights, for example). Its results are then ready a little
-earlier than on a PS2. If a game misbehaves, set VU0 timing to Accurate for that game.
+You can pause the game while the menu is open, and choose whether the game behind
+it is blurred, dimmed or clear. **Settings → App → Advanced options** shows
+additional settings, including per-game blending accuracy. The default blending
+setting follows the game database. Higher settings can improve effects and may
+reduce performance.
+
+VU0 timing defaults to Fast for better performance. If a game behaves incorrectly,
+you can try Accurate in its Emulation settings.
 
 ### Cheats
 
@@ -106,12 +105,15 @@ For Final Fantasy X International, enable **All Al Bhed Primers** after loading 
 the game, and check **Items → Key Items** for volumes I–XXVI. Save in-game to keep the primers.
 
 ### Display and sound
-- 60 Hz, or 120 Hz with VRR on displays that support it; adjustable frame delay.
-- Motion (at 120 Hz, with or without VRR, at any game frame rate): BFI (black frame insertion, docked) for
-  sharper motion at half the brightness, or framegen, frames made from each part of the picture's motion
-  for every 120 Hz refresh, also in 30 fps games (four a game picture). Framegen: in-between frames (the
-  game's picture shown one picture late); Framegen (low delay): the picture at once, then moved on along
-  its motion until the next one (no delay, but a part that stops or turns overshoots briefly).
+- Use 60 Hz or supported 120 Hz and VRR modes on the Switch 2 screen or a compatible
+  TV or monitor when docked. Frame delay is adjustable.
+- **Motion at 120 Hz:** use BFI for sharper motion when docked, or Framegen for smoother
+  movement on the Switch 2 screen or a compatible docked display. Framegen includes a
+  low-delay option and works with 30 fps and 60 fps games.
+- **TV borders:** frame the game in one of 10 TV overlays by Duimon, from a classic grille
+  to a RetroArch-style set, with night versions for a darker room. Each border sets up the matching
+  picture effects and fits the game into the screen for you. Choose one in Picture settings, for
+  all games or just one.
 - Volume, audio buffer size and controller vibration strength.
 
 ## Controllers
@@ -237,4 +239,5 @@ the app with the GPL text.
 - Per-game CPU settings adapted (converted to SW2PS2's own table) from the community-tested
   [AetherSX2/NetherSX2 playable lists](https://github.com/Darkelf2024/PS2-Playable-Lists-for-AetherSX2-NetherSX2)
   by Darkelf2024, licensed [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+- TV borders by Duimon, included unmodified under CC BY-NC-ND 4.0 (see `romfs/licenses/Duimon-TV-overlays.txt`)
 - Fonts: Roboto (Apache 2.0), Source Code Pro (OFL 1.1) — licences in `romfs/licenses`.
