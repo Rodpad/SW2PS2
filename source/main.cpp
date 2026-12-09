@@ -140,9 +140,13 @@ static void applyTheme(int i) {
 }
 static Color col(uint32_t c, float a = 1) { return gfx::rgb(c, a); }
 
-static const vector<string> TV_BORDERS = {"Off", "", "", "Silver Grille", "", "", "", "RetroArch Digital", "", "", "", "Charcoal Grille (flat)", "Charcoal Panels (flat)", "Silver Grille (flat)", "Charcoal Grille (flat night)", "Charcoal Panels (flat night)", "Silver Grille (flat night)", "", "", "Silver Grille (night)", "", "", "", "RetroArch Digital (night)", ""};
+static const vector<string> TV_BORDERS = {"Off", "", "", "Silver Grille", "", "", "", "RetroArch Digital", "", "", "", "Charcoal Grille (flat)", "Charcoal Panels (flat)", "Silver Grille (flat)", "Charcoal Grille (flat night)", "Charcoal Panels (flat night)", "Silver Grille (flat night)", "", "", "Silver Grille (night)", "", "", "", "RetroArch Digital (night)", "", "Carbon Fibre",
+  "Shelf TV (grey, speakers)", "Shelf TV (white, speakers)", "Shelf TV (black)", "", "Shelf TV (charcoal)", "Shelf TV (grilles)"};
+static const int TV_BORDER_COUNT = 32;  // (id 25: the Mega Bezel carbon-fibre frame, GPL-3.0; 26-31: Soqueroeu generic TVs)
+// Soqueroeu TVs have a painted, opaque screen: the picture is drawn over the border.
+static bool tvBorderUnderPicture(int id) { return id >= 26 && id <= 31; }
 // Display order groups variants; the IDs remain stable in saved settings.
-static const vector<int> TV_BORDER_ORDER = {0, 11, 14, 12, 15, 3, 13, 19, 16, 7, 23};
+static const vector<int> TV_BORDER_ORDER = {0, 11, 14, 12, 15, 3, 13, 19, 16, 7, 23, 25, 26, 27, 28, 30, 31};  // (29, Shelf TV plain, removed)
 static vector<string> tvBorderChoices() { vector<string> names; for (int id : TV_BORDER_ORDER) names.push_back(TV_BORDERS[id]); return names; }
 static int tvBorderChoice(int id) { auto i = std::find(TV_BORDER_ORDER.begin(), TV_BORDER_ORDER.end(), id); return i == TV_BORDER_ORDER.end() ? 0 : (int)(i - TV_BORDER_ORDER.begin()); }
 static int tvBorder = 0;
@@ -399,9 +403,11 @@ static void restoreNoBorderEffects() {
 static void applyTvBorderEffects() {
   const int value = tvBorder;
   if (!value) return;
-  if (value >= 11 && value <= 16) {
+  if (tvBorderUnderPicture(value)) {
+    curvature = 0; cornerRadius = 1; cornerSoftness = 2; vignette = 1; vignetteSize = 0;  // flat, Small corners, Medium softness
+  } else if (value >= 11 && value <= 16) {
     curvature = 0; cornerRadius = 0; vignette = 1; vignetteSize = 0;
-  } else if ((value >= 1 && value <= 3) || (value >= 17 && value <= 19) || value == 23) {
+  } else if ((value >= 1 && value <= 3) || (value >= 17 && value <= 19) || value == 23 || value == 25) {
     curvature = 2; cornerRadius = 1; cornerSoftness = 2; vignette = 1; vignetteSize = 0;
   } else if ((value >= 7 && value <= 10) || value == 24) {
     curvature = 2; cornerRadius = 5; cornerSoftness = 1; vignette = 1; vignetteSize = 0;
@@ -1278,8 +1284,17 @@ static void fitBorderPicture() {
       {590, 73, 2660, 1995}, {590, 73, 2660, 1995}, {590, 73, 2660, 1995},
       {794, 230, 2266, 1700}, {794, 230, 2266, 1700}, {794, 230, 2266, 1700},
       {938, 317, 1965, 1474}, {768, 360, 1918, 1439}, {1138, 495, 1565, 1174},
-      {711, 167, 2434, 1826}, {794, 230, 2266, 1700}
+      {711, 167, 2434, 1826}, {794, 230, 2266, 1700},
+      {731, 190, 2376, 1780},  // Carbon Fibre: the curved opening at its widest and tallest (its corners cover the picture's)
+      // Shelf TVs: a 4:3 rectangle centred on each TV's screen hole, widened by the
+      // 3-pixel margin below. Grey, white, charcoal, grilles: the painted screen inside
+      // the hole's dark recess. Black and plain have no recess: inset 20 px from the hole.
+      {997, 231, 1846, 1386}, {997, 231, 1846, 1386}, {997, 220, 1845, 1385},  // grey, white: 6 above centre
+      {968, 243, 1905, 1430},
+      {1001, 242, 1838, 1380},  // charcoal: 6 above centre in its black hole (228-1648)
+      {993, 266, 1854, 1392}
     };
+    static_assert(sizeof opening / sizeof opening[0] == TV_BORDER_COUNT, "one opening per TV border");
     const Aperture& a = opening[tvBorder];
     const int left = (int)ceil((a.x + 3.0) * vw / 3840), top = (int)ceil((a.y + 3.0) * vh / 2160);
     const int right = (int)floor((a.x + a.w - 3.0) * vw / 3840), bottom = (int)floor((a.y + a.h - 3.0) * vh / 2160);
@@ -2830,7 +2845,7 @@ static void drawGame(bool dim) {
     pendingStatePreview.clear();
     gfx::beginFrame(gfx::Color{0, 0, 0, 1});
   }
-  if (running) { gfx::pictureDraw(picture, picX, picY, picW, picH, picCX, picCY, picCW, picCH); drawTvBorder(); }
+  if (running) { drawTvBorder(true); gfx::pictureDraw(picture, picX, picY, picW, picH, picCX, picCY, picCW, picCH); drawTvBorder(false); }
   drawStatsBar();
   if (autoTest && !autoWaiting && running && !autoLabel.empty()) {
     string t = gfx::ellipsize(autoLabel, gfx::UI_W - 72, 18);

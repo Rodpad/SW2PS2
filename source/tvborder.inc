@@ -1,7 +1,7 @@
 // Preload all available TV textures while the browser or game is running.
 // Decoding stays on the worker; a single decoded image waits for GPU upload.
-static gfx::Image* tvBorderImages[25] = {};
-static std::atomic<bool> tvBorderUploaded[25]{};
+static gfx::Image* tvBorderImages[TV_BORDER_COUNT] = {};
+static std::atomic<bool> tvBorderUploaded[TV_BORDER_COUNT]{};
 static Thread tvBorderThread;
 static bool tvBorderThreadMade = false;
 static std::atomic<bool> tvBorderStop{false};
@@ -16,7 +16,7 @@ static void tvBorderWorker(void*) {
     { std::lock_guard<std::mutex> lock(tvBorderMutex); waiting = tvBorderReady != 0; }
     if (waiting) { svcSleepThread(10000000); continue; }
     const int wanted = tvBorderWanted.load();
-    int selected = wanted > 0 && wanted < 25 && !tvBorderUploaded[wanted].load() ? wanted : 0;
+    int selected = wanted > 0 && wanted < TV_BORDER_COUNT && !tvBorderUploaded[wanted].load() ? wanted : 0;
     if (!selected) for (int id : TV_BORDER_ORDER) if (id && !tvBorderUploaded[id].load()) { selected = id; break; }
     if (!selected) { svcSleepThread(10000000); continue; }
     char path[64]; snprintf(path, sizeof path, "romfs:/tv-borders/%02d.png", selected);
@@ -73,16 +73,44 @@ static void pollTvBorder() {
     tvBorderImages[ready] = image;
     tvBorderUploaded[ready].store(true);
   }
-  if (selected > 0 && selected < 25 && tvBorderImages[selected] && pendingTvBorder >= 0) {
+  if (selected > 0 && selected < TV_BORDER_COUNT && tvBorderImages[selected] && pendingTvBorder >= 0) {
     pendingTvBorder = -1;
     activateTvBorder(selected);
     borderPictureChanged();
     if (mode != "cycle" && mode != "menu" && mode != "settings") saveSettings();
   }
 }
-static void drawTvBorder() {
-  if (tvBorderVisible && tvBorder > 0 && tvBorder < 25 && tvBorderImages[tvBorder])
+// Called before the picture (underPicture) and after it; each border draws in one of the two.
+static void drawTvBorder(bool underPicture) {
+  if (tvBorderUnderPicture(tvBorder) != underPicture) return;
+  if (tvBorderVisible && tvBorder > 0 && tvBorder < TV_BORDER_COUNT && tvBorderImages[tvBorder]) {
     gfx::imageDraw(tvBorderImages[tvBorder], 0, 0, gfx::SCREEN_W / UI_SCALE, gfx::SCREEN_H / UI_SCALE);
+    if (underPicture) {
+      // Shelf TVs: cover each painted screen hole with pure black (drawn over the
+      // unmodified image), measured in its 3840x2160 coordinates, with its corner radius.
+      struct Hole { float x, y, w, h, radius; };
+      static const Hole holes[] = {
+        {976, 212, 1888, 1425, 24}, {976, 212, 1888, 1425, 24}, {979, 204, 1882, 1419, 24},  // black: narrowed below
+        {946, 226, 1948, 1464, 30}, {976, 228, 1888, 1421, 24}, {976, 248, 1888, 1421, 24}
+      };
+      const float k = (float)gfx::UI_W / 3840;
+      if (tvBorder == 28) {
+        // Shelf TV (black): its window is wider than 4:3. Narrow it by 46 px a side with
+        // copies of the TV's own frame from the same image: the case band left/right of
+        // the window is widened, and the groove, lip and window edge are moved inward.
+        auto part = [&](float sx, float sw, float dx, float dw) {
+          const float y0 = 100, y1 = 1720;
+          gfx::imageDrawPart(tvBorderImages[tvBorder], dx * k, y0 * k, dw * k, (y1 - y0) * k,
+                             sx / 3840, y0 / 2160, (sx + sw) / 3840, y1 / 2160);
+        };
+        const float d = 46;
+        part(864, 32, 864, 32 + d);  part(896, 64, 896 + d, 64);         // left
+        part(2944, 32, 2944 - d, 32 + d);  part(2880, 64, 2880 - d, 64);  // right
+      }
+      const Hole& h = holes[tvBorder - 26];
+      gfx::rect(h.x * k, h.y * k, h.w * k, h.h * k, gfx::Color{0, 0, 0, 1}, h.radius * k);
+    }
+  }
 }
 static void stopTvBorderWorker() {
   if (tvBorderThreadMade) { tvBorderStop.store(true); threadWaitForExit(&tvBorderThread); threadClose(&tvBorderThread); tvBorderThreadMade = false; }
