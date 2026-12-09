@@ -190,7 +190,11 @@ static const int FRAME_DELAY_MS[3] = {0, 4, 8};
 static const vector<string> AUDIO_BUFFERS = {"Small", "Normal", "Large"};
 static const int AUDIO_TARGET_FRAMES[3] = {1920, 2880, 4320};  // queued audio: 40 / 60 / 90 ms at 48 kHz
 static const vector<string> DISPLAY_MODES = {"60 Hz", "120 Hz / VRR"};
-static const vector<string> FF_MODES = {"Off", "Hold Plus + ZR", "Toggle Plus + ZR"};  // (ZR alone is the PS2's R2)
+static const vector<string> FF_MODES = {"Off", "Hold", "Toggle"};
+// Fast-forward's button or two-button combo (HidNpadButton bits; Settings -> Controls). Plus + ZR by
+// default, as ZR alone is the PS2's R2 and the left thumb stays on the stick.
+static const u64 FF_BUTTONS_DEFAULT = HidNpadButton_Plus | HidNpadButton_ZR;
+static u64 ffButtons = FF_BUTTONS_DEFAULT;
 static const vector<string> FF_SPEEDS = {"1.5x", "2x", "3x", "4x"};
 static const double FF_FACTOR[4] = {1.5, 2, 3, 4};
 static const vector<string> STATS_LEVELS = {"Off", "FPS", "Full", "Full + graph"};
@@ -604,6 +608,20 @@ static const char* switchButtonName(int bit) {
                               "SL (left Joy-Con)", "SR (left Joy-Con)", "SL (right Joy-Con)", "SR (right Joy-Con)"};
   return bit >= 0 && bit < 28 ? N[bit] : "";
 }
+static string ffButtonsName(u64 m) {
+  string out;
+  for (int b = 0; b < 28; b++) if (m >> b & 1) {
+    const char* n = switchButtonName(b);
+    out += (out.empty() ? "" : " + ") + string(!strcmp(n, "+") ? "Plus" : !strcmp(n, "-") ? "Minus" : n);
+  }
+  return out;
+}
+// The fast-forward button screen: hold one button, or two together, then let go.
+static u64 ffBindSeen = 0;
+static bool ffBindWaitRelease = true;
+static double ffBindDeadline = 0;
+static const double FF_BIND_WAIT_MS = 6000;
+static void openFfBind();
 // Automated test (autotest.json, see main): overrides apply to one run and are not saved.
 static bool autoTest = false, autoAgent = false, autoWaiting = false, autoUnthrottled = false, autoUnthrottledOn = false;
 extern "C" void sw2ax_set_unthrottled(int on) __attribute__((weak));
@@ -841,7 +859,7 @@ static Json settingsJson(const GameVals& g) {
   j.set("romDir", Json::string(romDir)); j.set("biosDir", Json::string(biosDir));
   j.set("advanced", Json::boolean(showAdvanced));
   j.set("runAhead", Json::number(runAhead)); j.set("frameDelay", Json::number(frameDelay)); j.set("audioBuffer", Json::number(audioBuffer));
-  j.set("display", Json::number(displayMode)); j.set("motion", Json::number(motionMode)); j.set("rewind", Json::boolean(rewindOn)); j.set("fastForward", Json::number(ffMode)); j.set("ffSpeed", Json::number(ffSpeed));
+  j.set("display", Json::number(displayMode)); j.set("motion", Json::number(motionMode)); j.set("rewind", Json::boolean(rewindOn)); j.set("fastForward", Json::number(ffMode)); j.set("ffButtons", Json::number((double)ffButtons)); j.set("ffSpeed", Json::number(ffSpeed));
   j.set("ps2Resolution", Json::number(ps2Resolution)); j.set("ps2EeSpeed", Json::number(ps2EeSpeed)); j.set("ps2Fpu", Json::number(ps2Fpu)); j.set("ps2CycleSkip", Json::number(ps2CycleSkip));
   { Json rb = Json::object(); for (auto& kv : gameReadback) if (kv.second) rb.set(kv.first, Json::number(kv.second)); j.set("gameReadback", rb); }
   { Json vu = Json::object(); for (auto& kv : gameVu0) if (kv.second) vu.set(kv.first, Json::number(kv.second)); j.set("gameVu0", vu); }
@@ -897,7 +915,9 @@ static void applySettingsJson(const Json& v) {
   if (const Json* r = v.get("biosDir")) if (r->isStr() && !r->s.empty()) biosDir = r->s;
   runAhead = pick(v.get("runAhead"), RUN_AHEADS.size(), runAhead); frameDelay = pick(v.get("frameDelay"), FRAME_DELAYS.size(), frameDelay);
   audioBuffer = pick(v.get("audioBuffer"), AUDIO_BUFFERS.size(), audioBuffer); displayMode = pick(v.get("display"), DISPLAY_MODES.size(), displayMode); motionMode = pick(v.get("motion"), 4, motionMode);
-  ffMode = pick(v.get("fastForward"), FF_MODES.size(), ffMode); /* new key: saved "ffMode" was always Off before PS2 had fast-forward */ ffSpeed = pick(v.get("ffSpeed"), FF_SPEEDS.size(), ffSpeed);
+  ffMode = pick(v.get("fastForward"), FF_MODES.size(), ffMode); ffButtons = FF_BUTTONS_DEFAULT;
+  if (const Json* b = v.get("ffButtons")) if (b->isNum()) { const u64 m = (u64)b->n & MAPPABLE; if (m && __builtin_popcountll(m) <= 2) ffButtons = m; }
+  /* new key: saved "ffMode" was always Off before PS2 had fast-forward */ ffSpeed = pick(v.get("ffSpeed"), FF_SPEEDS.size(), ffSpeed);
   ps2Resolution = pick(v.get("ps2Resolution"), RESOLUTIONS.size(), ps2Resolution);
   ps2EeSpeed = std::min(pick(v.get("ps2EeSpeed"), EE_SPEEDS.size(), ps2EeSpeed), 1);  // (60% and 50% are no longer offered: 75%)
   if (!v.get("ee75") && ps2EeSpeed == 0) ps2EeSpeed = 1;  // 75% became the default (1.0.2); once, for settings saved on the old 100% default
@@ -2585,6 +2605,7 @@ static vector<SettingItem> settingsItems() {
       {"Motion", motionChoices, motionGet, motionSet},
       {"Rewind (hold ZL)", [] { return OFF_ON; }, [] { return rewindOn ? 1 : 0; }, [](int v) { rewindOn = v != 0; }},
       {"Fast-forward", [] { return FF_MODES; }, [] { return ffMode; }, [](int v) { ffMode = v; }},
+      {"Fast-forward buttons", [] { return vector<string>{ffButtonsName(ffButtons) + " - {A} to change"}; }, [] { return 0; }, [](int) { if (settingsByA) openFfBind(); }},
       {"Fast-forward speed", [] { return FF_SPEEDS; }, [] { return ffSpeed; }, [](int v) { ffSpeed = v; }},
       {"Quick-resume save", [] { return OFF_ON; }, [] { return resumeOnQuit ? 1 : 0; }, [](int v) { resumeOnQuit = v != 0; }},
       {"Auto-load Quick-resume save", [] { return OFF_ON; }, [] { return autoLoadState ? 1 : 0; }, [](int v) { autoLoadState = v != 0; }},
@@ -2610,7 +2631,7 @@ static int settingsCatOf(const string& label) {
   static const vector<string> EMU = {"Emulated CPU speed (next start)", "Emulated CPU cycle skip (next start)", "Switch 2 CPU clock (next start)", "GPU clock", "Quick-resume save", "Auto-load Quick-resume save", "Audio buffer", "Frame delay (60 Hz)", "Fast-forward speed"};
   static const vector<string> PIC = {"TV border", "Resolution", "Aspect", "Scale", "Overscan", "Display", "Motion", "Anti-aliasing", "Force widescreen (where supported)", "Force progressive scan (where supported)", "Sharp 2D"};
   static const vector<string> EFFECTS = {"Signal", "Shader", "Brightness boost", "Curvature", "Corner radius", "Corner softness", "Vignette strength", "Vignette size"};
-  static const vector<string> CTL = {"Fast-forward", "Vibration", "Pair controllers", "Player 1 buttons", "Player 2 buttons", "Multitap (players 3-4)", "Player 3 buttons", "Player 4 buttons", "Reset button mapping"};
+  static const vector<string> CTL = {"Fast-forward", "Fast-forward buttons", "Vibration", "Pair controllers", "Player 1 buttons", "Player 2 buttons", "Multitap (players 3-4)", "Player 3 buttons", "Player 4 buttons", "Reset button mapping"};
   static const vector<string> LIBRARY = {"ROM folder", "Game list view", "Game details panel", "Game names", "Download missing box art and descriptions", "Download all box art and descriptions"};
   return contains(EMU, label) ? 0 : contains(PIC, label) ? 1 : contains(EFFECTS, label) ? 2 : contains(CTL, label) ? 3 : contains(LIBRARY, label) ? 4 : 5;
 }
@@ -2770,6 +2791,22 @@ static void drawRemap() {
     const float tw = gfx::textWidth(OPTS[i], BTN_TEXT);
     textMid(OPTS[i], bx + (bw - tw) / 2, cy, btnH(), BTN_TEXT, col(done ? C_TEXT : C_DIM));
   }
+}
+static void openFfBind() { ffBindSeen = 0; ffBindWaitRelease = true; ffBindDeadline = nowMs() + FF_BIND_WAIT_MS; mode = "ffbind"; }
+static void drawFfBind() {
+  const float winW = 640, padX = 20, padY = 18, innerW = winW - 2 * padX;
+  const float winH = padY * 2 + 34 + 12 + 30 + 10 + 30;
+  const float x = (gfx::UI_W - winW) / 2, y = roundf((gfx::UI_H - winH) / 2);
+  gfx::rect(x, y, winW, winH, col(C_PANEL), 14, 1, col(C_LINE));
+  float cx = x + padX, cy = y + padY;
+  panelHeader(cx, cy, "Fast-forward buttons", "for all games");
+  cy += 34 + 12;
+  string hint = ffBindWaitRelease ? string("Let go of all buttons...")
+              : ffBindSeen ? "Let go to use " + ffButtonsName(ffBindSeen)
+              : "Hold one button, or two together, then let go (" + std::to_string(std::max(1, (int)ceil((ffBindDeadline - nowMs()) / 1000))) + " s)";
+  textMid(gfx::ellipsize(hint, innerW, 18), cx, cy, 26, 18, col(C_TEXT));
+  cy += 40;
+  textMid(gfx::ellipsize("Now: " + ffButtonsName(ffButtons), innerW, 18), cx, cy, 26, 18, col(C_DIM));
 }
 #include "settingsdraw.inc"  // (shared: sw2ui/source)
 #include "credits.inc"  // (shared: sw2ui/source)
@@ -2985,10 +3022,10 @@ static void runFrame(u64 bits, u64 bits2, bool behindMenu) {
   // Fast-forward (ZR hold or toggle) and rewind (hold ZL); both together open
   // the menu, so each acts only while the other is not held.
   bool both = menuCombo(bits);
-  // ZL/ZR are the PS2's L2/R2, so fast-forward is Plus (Start) + ZR, which the game then does not get.
-  bool zr = (bits & HidNpadButton_Plus) && (bits & HidNpadButton_ZR), zl = false;
+  // Fast-forward's own button or combo (Plus + ZR by default), which the game then does not get.
+  bool zr = ffButtons && (bits & ffButtons) == ffButtons, zl = false;
   (void)both;
-  if (ffMode && zr) bits &= ~(u64)(HidNpadButton_Plus | HidNpadButton_ZR);
+  if (ffMode && zr) bits &= ~ffButtons;
   if (ffMode == 2 && zr && !ffPrevHeld) ffLatched = !ffLatched;
   ffPrevHeld = zr;
   if (ffMode != 2) ffLatched = false;
@@ -3969,6 +4006,17 @@ static void handleUi(u64 bits) {
       else if (remapPick == 1) openRemap(remapWho, remapForGame);
       else mode = remapForGame ? "menu" : "settings";
     } else if (pressed & B_B) mode = remapForGame ? "menu" : "settings";
+  } else if (mode == "ffbind") {
+    u64 held = 0;
+    for (int pl = 0; pl < 4; pl++) if (padConnected(pl)) held |= padGetButtons(padStates[pl]) & MAPPABLE;
+    if (ffBindWaitRelease) { if (!held) { ffBindWaitRelease = false; ffBindDeadline = t + FF_BIND_WAIT_MS; } return; }
+    if (held) { ffBindSeen |= held; return; }
+    if (ffBindSeen) {
+      if (__builtin_popcountll(ffBindSeen) > 2) { showToast("Use one button, or two together", 2500); openFfBind(); return; }
+      ffButtons = ffBindSeen; saveSettings();
+      showToast("Fast-forward: " + ffButtonsName(ffButtons), 2500); mode = "settings"; return;
+    }
+    if (t >= ffBindDeadline) mode = "settings";  // nothing pressed: unchanged
   } else if (mode == "stateslots") {
     stateSlotsInput(ev.up, ev.down, pressed);
   } else if (mode == "continue") {
@@ -5071,6 +5119,7 @@ int main(int argc, char** argv) {
       else if (mode == "memcards") drawMemoryCards();
       else if (mode == "credits") drawCredits();
       else if (mode == "remap") drawRemap();
+      else if (mode == "ffbind") { drawBrowser(); drawSettingsFaded(); drawFfBind(); }
       else if (mode == "folders") drawFolderPicker();
       else { drawBrowser(); if (mode == "browser" && settingsFade.alpha() > 0) drawSettingsFaded(); }  // (closed: it fades out)
       if (mode == "message") drawMessage();
